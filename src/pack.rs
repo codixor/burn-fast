@@ -968,7 +968,9 @@ mod tests {
     /// The parallel block decode reproduces the packed weights within one int4 step of each block.
     #[test]
     fn zq4_round_trip_within_one_step() {
-        let dev = Device::default();
+        let Some(dev) = crate::fast::test_device() else {
+            return;
+        };
         let src: Linear = LinearConfig::new(96, 40).init(&dev);
         let (bytes, snr, nq, _) = write(&src, 32, false).unwrap();
         assert!(nq >= 1 && snr > 15.0, "snr {snr}");
@@ -1028,7 +1030,9 @@ mod tests {
 
     #[test]
     fn packed_entries_are_zero_copy_slices_and_decode_like_apply() {
-        let dev = Device::default();
+        let Some(dev) = crate::fast::test_device() else {
+            return;
+        };
         let (bytes, ..) = write(&net(&dev, false), 16, false).unwrap();
         let owner = Owner(bytes.clone());
         let range = owner.0.as_ptr_range();
@@ -1056,7 +1060,9 @@ mod tests {
     #[test]
     fn packed_linears_give_bit_identical_outputs_without_materializing() {
         use burn::tensor::{Distribution, Tensor};
-        let dev = Device::default();
+        let Some(dev) = crate::fast::test_device() else {
+            return;
+        };
         let (bytes, ..) = write(&net(&dev, false), 16, false).unwrap();
         let mut full = net(&dev, false);
         apply(&mut full, &bytes).unwrap();
@@ -1081,7 +1087,9 @@ mod tests {
 
     #[test]
     fn shared_raw_tensors_are_zero_copy_and_equal_to_apply() {
-        let dev = Device::default();
+        let Some(dev) = crate::fast::test_device() else {
+            return;
+        };
         let (bytes, ..) = write(&net(&dev, false), 16, false).unwrap();
         let (mut views, mut raw) = (0, 0);
         for pad in 0..4 {
@@ -1127,7 +1135,9 @@ mod tests {
 
     #[test]
     fn unknown_tensor_in_rest_is_an_error() {
-        let dev = Device::default();
+        let Some(dev) = crate::fast::test_device() else {
+            return;
+        };
         let (bytes, ..) = write(&net(&dev, false), 16, false).unwrap();
         let src = bytes::Bytes::from(bytes);
         let mut m = net(&dev, false);
@@ -1183,7 +1193,9 @@ mod tests {
 
     #[test]
     fn truncated_payload_is_an_error() {
-        let dev = Device::default();
+        let Some(dev) = crate::fast::test_device() else {
+            return;
+        };
         let src: Linear = LinearConfig::new(64, 8).init(&dev);
         let (bytes, ..) = write(&src, 32, false).unwrap();
         let mut dst: Linear = LinearConfig::new(64, 8).init(&dev);

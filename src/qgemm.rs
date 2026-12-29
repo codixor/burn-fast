@@ -138,6 +138,7 @@ pub trait Source: Sync {
     fn rows(&self, k0: usize, out: &mut [f32]);
 }
 
+#[cfg(feature = "burn")]
 impl Source for crate::pack::PackedQ4 {
     fn k(&self) -> usize {
         self.dims[0]
@@ -150,6 +151,7 @@ impl Source for crate::pack::PackedQ4 {
     }
 }
 
+#[cfg(feature = "burn")]
 impl Source for crate::pack8::PackedQ8 {
     fn k(&self) -> usize {
         self.dims[0]
@@ -1696,6 +1698,7 @@ impl Static {
     ///
     /// Parallelizes across disjoint `NR`-column panels via Rayon on native targets while producing bit-identical
     /// `qb` and `ws` to transposing `p.to_vec()` into `[k, n]` and calling `Static::new(&Dense { ... }, false)`.
+    #[cfg(feature = "burn")]
     pub fn from_transposed_q8(p: &crate::pack8::PackedQ8) -> Self {
         assert_eq!(p.dims.len(), 2, "Static::from_transposed_q8: expected rank-2 PackedQ8");
         let (n, k) = (p.dims[0], p.dims[1]);
@@ -1743,6 +1746,41 @@ impl Static {
         let mut row = vec![0f32; k];
         for (panel, (ws_p, qb_p)) in ws.chunks_mut(NR).zip(qb.chunks_exact_mut(panel_bytes)).enumerate() {
             fill_panel(panel, ws_p, qb_p, &mut row);
+        }
+        qb.shrink_to_fit();
+        Static { qb, ws, k, n, cinv: None }
+    }
+
+    /// Builds a pre-packed [`Static`] weight directly from a row-major `k x n` signed int8 matrix `q`
+    /// and per-column scales `ws` (`n`) without dequantizing or re-quantizing.
+    ///
+    /// Packs `q[k, n]` into `[n_panel][k4][NR][4]` (zero-padded to multiples of 4 along `k` and [`NR`]
+    /// along `n`) and keeps `ws` verbatim.
+    pub fn from_row_major_i8(q: &[i8], ws: Vec<f32>, k: usize, n: usize) -> Self {
+        assert!(k > 0 && n > 0, "Static::from_row_major_i8: k and n must be non-zero");
+        assert_eq!(Some(q.len()), k.checked_mul(n), "Static::from_row_major_i8: q length mismatch or k*n overflow");
+        assert_eq!(ws.len(), n, "Static::from_row_major_i8: ws length mismatch");
+        let (k4, np) = (k.div_ceil(4), n.div_ceil(NR));
+        assert!(
+            np.checked_mul(k4).and_then(|v| v.checked_mul(NR * 4)).is_some(),
+            "Static::from_row_major_i8: packed buffer size overflow"
+        );
+        let mut qb = vec![0i8; np * k4 * NR * 4];
+        for p in 0..np {
+            let j0 = p * NR;
+            let w = NR.min(n - j0);
+            let pbase = p * k4 * NR * 4;
+            for g in 0..k4 {
+                let k0 = g * 4;
+                let kh = 4.min(k - k0);
+                let gbase = pbase + g * NR * 4;
+                for t in 0..kh {
+                    let row = &q[(k0 + t) * n + j0..(k0 + t) * n + j0 + w];
+                    for (c, &val) in row.iter().enumerate() {
+                        qb[gbase + c * 4 + t] = val;
+                    }
+                }
+            }
         }
         qb.shrink_to_fit();
         Static { qb, ws, k, n, cinv: None }
@@ -2031,28 +2069,29 @@ mod tests {
         (emax / ymax, (e2 / y2).sqrt() as f32)
     }
 
+    #[cfg(feature = "burn")]
     #[derive(burn::module::Module, Debug)]
     struct One {
         l: burn::nn::Linear,
     }
 
-    fn q4_weight(k: usize, n: usize) -> crate::pack::PackedQ4 {
+    #[cfg(feature = "burn")]
+    fn q4_weight(k: usize, n: usize, dev: &burn::tensor::Device) -> crate::pack::PackedQ4 {
         use burn::nn::LinearConfig;
-        let dev = burn::tensor::Device::default();
-        let one = One { l: LinearConfig::new(k, n).init(&dev) };
+        let one = One { l: LinearConfig::new(k, n).init(dev) };
         let (bytes, ..) = crate::pack::write(&one, 16, false).unwrap();
         let src = bytes::Bytes::from(bytes);
-        let mut m = One { l: LinearConfig::new(k, n).init(&dev) };
+        let mut m = One { l: LinearConfig::new(k, n).init(dev) };
         crate::pack::apply_packed(&mut m, &src).unwrap().remove("l").expect("packed int4 weight")
     }
 
-    fn q8_weight(w: &[f32], k: usize, n: usize) -> crate::pack8::PackedQ8 {
+    #[cfg(feature = "burn")]
+    fn q8_weight(w: &[f32], k: usize, n: usize, dev: &burn::tensor::Device) -> crate::pack8::PackedQ8 {
         use burn::nn::{Linear, LinearConfig};
         use burn::tensor::{Tensor, TensorData};
         use burn_store::{BurnpackStore, ModuleSnapshot};
-        let dev = burn::tensor::Device::default();
-        let mut l: Linear = LinearConfig::new(k, n).init(&dev);
-        l.weight = burn::module::Param::from_tensor(Tensor::<2>::from_data(TensorData::new(w.to_vec(), [k, n]), &dev));
+        let mut l: Linear = LinearConfig::new(k, n).init(dev);
+        l.weight = burn::module::Param::from_tensor(Tensor::<2>::from_data(TensorData::new(w.to_vec(), [k, n]), dev));
         let (one, ..) = crate::quant::compress(One { l }, 16, 8, false, true);
         let mut store = BurnpackStore::from_bytes(None);
         one.save_into(&mut store).unwrap();
@@ -2286,9 +2325,12 @@ mod tests {
             assert_eq!(pr.wrow.len(), k);
             assert_eq!(col_scales(&dense).len(), n);
             assert_eq!(smooth_factors(&x_buf, m, k, &pr.wrow, 0.5).len(), k);
-            let (q8_empty, ..) = crate::pack8::PackedQ8::from_f32_parallel(&w_buf, vec![n, k], 16, false, false);
-            let st = Static::from_transposed_q8(&q8_empty);
-            assert_eq!((st.k, st.n), (k, n));
+            #[cfg(feature = "burn")]
+            {
+                let (q8_empty, ..) = crate::pack8::PackedQ8::from_f32_parallel(&w_buf, vec![n, k], 16, false, false);
+                let st = Static::from_transposed_q8(&q8_empty);
+                assert_eq!((st.k, st.n), (k, n));
+            }
         }
 
         // Large tensors crossing all parallel thresholds.
@@ -2311,19 +2353,26 @@ mod tests {
         let sf4 = p4.install(|| smooth_factors(&x, m, k, &pr4.wrow, 0.5));
         assert!(sf1.iter().zip(&sf4).all(|(a, b)| a.to_bits() == b.to_bits()));
 
-        let (q8, ..) = crate::pack8::PackedQ8::from_f32_parallel(&w, vec![n, k], 32, false, true);
-        let st1 = p1.install(|| Static::from_transposed_q8(&q8));
-        let st4 = p4.install(|| Static::from_transposed_q8(&q8));
-        assert_eq!(st1.qb, st4.qb);
-        assert!(st1.ws.iter().zip(&st4.ws).all(|(a, b)| a.to_bits() == b.to_bits()));
+        #[cfg(feature = "burn")]
+        {
+            let (q8, ..) = crate::pack8::PackedQ8::from_f32_parallel(&w, vec![n, k], 32, false, true);
+            let st1 = p1.install(|| Static::from_transposed_q8(&q8));
+            let st4 = p4.install(|| Static::from_transposed_q8(&q8));
+            assert_eq!(st1.qb, st4.qb);
+            assert!(st1.ws.iter().zip(&st4.ws).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
     }
 
+    #[cfg(feature = "burn")]
     #[test]
     fn static_from_transposed_q8_matches_dense_transpose() {
+        let Some(dev) = crate::fast::test_device() else {
+            return;
+        };
         let mut seed = 53u64;
         for &(n, k) in &[(29usize, 32usize), (12, 16), (37, 19)] {
             let w: Vec<f32> = (0..n * k).map(|_| lcg(&mut seed) * 0.25).collect();
-            let q8 = q8_weight(&w, n, k);
+            let q8 = q8_weight(&w, n, k, &dev);
             let f = q8.to_vec();
             let mut wt = vec![0f32; k * n];
             for v in 0..n {
@@ -2396,11 +2445,15 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "burn")]
     #[test]
     fn smoothing_within_bound_and_helps_outlier_channels() {
+        let Some(dev) = crate::fast::test_device() else {
+            return;
+        };
         let mut seed = 5u64;
         let (m, k, n) = (40usize, 96usize, 36usize);
-        let q = q4_weight(k, n);
+        let q = q4_weight(k, n, &dev);
         let x: Vec<f32> =
             (0..m * k).map(|i| lcg(&mut seed) * if [3, 40, 77].contains(&(i % k)) { 20.0 } else { 1.0 }).collect();
         let sdot = available();
@@ -2462,18 +2515,22 @@ mod tests {
         assert_eq!(y, want);
     }
 
+    #[cfg(feature = "burn")]
     #[test]
     fn int4_and_int8_weights_within_bound() {
+        let Some(dev) = crate::fast::test_device() else {
+            return;
+        };
         let mut seed = 3u64;
         for &(m, k, n) in &[(24usize, 64usize, 48usize), (50, 192, 96), (13, 32, 10)] {
-            let q = q4_weight(k, n);
+            let q = q4_weight(k, n, &dev);
             let x: Vec<f32> = (0..m * k).map(|_| lcg(&mut seed) * 2.0).collect();
             let (_, rf) = check(&q, &x, m, None, available());
             assert!(rf < 0.02);
         }
         let (m, k, n) = (20usize, 64usize, 32usize);
         let w: Vec<f32> = (0..k * n).map(|_| lcg(&mut seed) * 0.1).collect();
-        let q8 = q8_weight(&w, k, n);
+        let q8 = q8_weight(&w, k, n, &dev);
         let x: Vec<f32> = (0..m * k).map(|_| lcg(&mut seed)).collect();
         let (_, rf) = check(&q8, &x, m, None, available());
         assert!(rf < 0.02);
@@ -2566,6 +2623,70 @@ mod tests {
                 "m=1 parallel gemm_packed mismatch (bias={})",
                 b.is_some()
             );
+        }
+    }
+
+    #[test]
+    fn static_from_row_major_i8_matches_static_new() {
+        let mut seed = 173u64;
+        for &(m, k, n) in &[(1usize, 19usize, 13usize), (7, 23, 19), (17, 64, 37)] {
+            let mut q = vec![0i8; k * n];
+            for v in &mut q {
+                *v = (lcg(&mut seed) * 127.0).round().clamp(-127.0, 127.0) as i8;
+            }
+            // Pin one element per column to +/-127 so `Static::new` on dense `q * ws` recovers the exact column scale.
+            for j in 0..n {
+                q[(j % k) * n + j] = if j % 2 == 0 { 127 } else { -127 };
+            }
+            // Exact power-of-two scales guarantee `Static::new` reproduces identical `ws`, `qb`, and `linear_static` bits.
+            let ws_pow2: Vec<f32> = (0..n).map(|j| f32::from_bits(((120 + (j % 8)) as u32) << 23)).collect();
+            let dense_pow2: Vec<f32> = (0..k * n).map(|i| q[i] as f32 * ws_pow2[i % n]).collect();
+            let x: Vec<f32> = (0..m * k).map(|_| lcg(&mut seed) * 2.0).collect();
+            let b: Vec<f32> = (0..n).map(|_| lcg(&mut seed) * 0.2).collect();
+
+            let st_exact = Static::from_row_major_i8(&q, ws_pow2.clone(), k, n);
+            let st_exact_ref = Static::new(&Dense { w: &dense_pow2, k, n }, false);
+            assert_eq!(st_exact.k, k);
+            assert_eq!(st_exact.n, n);
+            assert!(st_exact.ws.iter().zip(&st_exact_ref.ws).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert_eq!(st_exact.qb, st_exact_ref.qb, "bit-exact qb mismatch {m}x{k}x{n}");
+
+            let mut y_exact = vec![f32::NAN; m * n];
+            let mut y_exact_ref = vec![f32::NAN; m * n];
+            linear_static(&x, m, &st_exact, Some(&b), &mut y_exact, false);
+            linear_static(&x, m, &st_exact_ref, Some(&b), &mut y_exact_ref, false);
+            assert!(
+                y_exact.iter().zip(&y_exact_ref).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "bit-exact linear_static mismatch {m}x{k}x{n}"
+            );
+
+            // General non-power-of-two scales + hardware kernel parity.
+            let ws: Vec<f32> = (0..n).map(|_| lcg(&mut seed).abs() * 0.05 + 1e-3).collect();
+            let dense: Vec<f32> = (0..k * n).map(|i| q[i] as f32 * ws[i % n]).collect();
+            let st_direct = Static::from_row_major_i8(&q, ws.clone(), k, n);
+            let st_ref = Static::new(&Dense { w: &dense, k, n }, false);
+            assert_eq!(st_direct.ws, ws);
+
+            let mut y_direct = vec![f32::NAN; m * n];
+            let mut y_ref = vec![f32::NAN; m * n];
+            linear_static(&x, m, &st_direct, Some(&b), &mut y_direct, false);
+            linear_static(&x, m, &st_ref, Some(&b), &mut y_ref, false);
+
+            let ymax = y_ref.iter().fold(0f32, |acc, v| acc.max(v.abs())).max(1.0);
+            for i in 0..m * n {
+                let diff = (y_direct[i] - y_ref[i]).abs();
+                assert!(
+                    diff <= 1e-5 * ymax,
+                    "{m}x{k}x{n} out {i}: direct {} vs ref {} (diff {diff:e})",
+                    y_direct[i],
+                    y_ref[i]
+                );
+            }
+            if available() {
+                let mut y_fast = vec![f32::NAN; m * n];
+                linear_static(&x, m, &st_direct, Some(&b), &mut y_fast, true);
+                assert_eq!(y_direct, y_fast, "hardware kernel mismatch on Static::from_row_major_i8 {m}x{k}x{n}");
+            }
         }
     }
 }

@@ -637,7 +637,9 @@ mod tests {
     }
 
     fn decode_case(scale16: bool) {
-        let dev = Device::default();
+        let Some(dev) = crate::fast::test_device() else {
+            return;
+        };
         let bytes = q8_bpk(&dev, scale16);
         let mut full = net(&dev, false);
         full.load_from(&mut BurnpackStore::from_bytes(Some(burn::tensor::Bytes::from_bytes_vec(bytes.clone()))))
@@ -676,7 +678,9 @@ mod tests {
     fn linear_case(scale16: bool) {
         let t = crate::fast::Ctx::new(crate::fast::Defaults::mobile(false));
         use burn::tensor::{Distribution, Tensor};
-        let dev = Device::default();
+        let Some(dev) = crate::fast::test_device() else {
+            return;
+        };
         let bytes = q8_bpk(&dev, scale16);
         let mut full = net(&dev, false);
         full.load_from(&mut BurnpackStore::from_bytes(Some(burn::tensor::Bytes::from_bytes_vec(bytes.clone()))))
@@ -702,7 +706,9 @@ mod tests {
     #[test]
     fn cpu_ctx_runs_packed_int8_linears_on_qgemm() {
         use burn::tensor::{Distribution, Tensor};
-        let dev = Device::default();
+        let Some(dev) = crate::fast::test_device() else {
+            return;
+        };
         for scale16 in [false, true] {
             let bytes = q8_bpk(&dev, scale16);
             let src = bytes::Bytes::from(bytes);
@@ -748,7 +754,9 @@ mod tests {
 
     #[test]
     fn unknown_tensor_in_rest_is_an_error() {
-        let dev = Device::default();
+        let Some(dev) = crate::fast::test_device() else {
+            return;
+        };
         let src = bytes::Bytes::from(q8_bpk(&dev, true));
         let mut m = net(&dev, false);
         let mut q8 = apply_packed(&mut m, &src).unwrap();

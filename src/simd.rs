@@ -1249,6 +1249,20 @@ mod wasm {
 // ------------------------------------------------------------------ dispatch -----------------------------
 // Each returns the index of the first element it did NOT process (0 = nothing done; `fast` finishes the rest).
 
+/// Returns `true` when `BURN_FAST_SIMD` permits AVX2-tier x86_64 kernels (i.e. not forced to `sse2` or `off`).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn x86_allows_avx2() -> bool {
+    x86::level() >= x86::Level::Avx2
+}
+
+/// Returns `true` when `BURN_FAST_SIMD` permits AVX-512-tier x86_64 kernels.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn x86_allows_avx512() -> bool {
+    x86::level() >= x86::Level::Avx512
+}
+
 #[allow(unreachable_code, unused_variables)]
 #[inline]
 pub fn exp(v: &mut [f32]) -> usize {

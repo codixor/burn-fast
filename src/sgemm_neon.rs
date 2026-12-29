@@ -298,6 +298,9 @@ pub fn gemm(a: &[f32], m: usize, b: &PackedB, c: &mut [f32], par: bool) {
         c[..mn].fill(0.0);
         return;
     }
+    #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+    let t = 1usize;
+    #[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
     let t = rayon::current_num_threads();
     if par && t > 1 && m >= 2 * MR * t {
         use rayon::prelude::*;
@@ -362,5 +365,46 @@ mod tests {
         let b = PackedB { k: 4, n: NR, data: vec![0.0; 4] };
         let mut c = vec![0.0f32; MR * NR];
         gemm_rows(&a, 4, 0, MR, &b, &mut c, NR);
+    }
+
+    #[test]
+    fn gemm_rows_strided_ldc_preserves_padding_and_matches_pack_b_t() {
+        let mut seed = 97u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for &(m, n, k, ldc) in
+            &[(7usize, 19usize, 23usize, 19usize), (7, 19, 23, 25), (1, 1, 1, 1), (16, 24, 37, 29), (9, 12, 5, 12)]
+        {
+            let a: Vec<f32> = (0..m * k).map(|_| next()).collect();
+            let bt: Vec<f32> = (0..n * k).map(|_| next()).collect();
+            let mut b = vec![0f32; k * n];
+            for j in 0..n {
+                for kk in 0..k {
+                    b[kk * n + j] = bt[j * k + kk];
+                }
+            }
+            let pb_ref = pack_b(&b, k, n, n);
+            let pb_got = pack_b_t(&bt, k, n);
+            let sentinel = -123.5f32;
+            let c_len = (m - 1) * ldc + n;
+            let mut c_ref = vec![sentinel; c_len];
+            let mut c_got = vec![sentinel; c_len];
+            gemm_rows(&a, k, 0, m, &pb_ref, &mut c_ref, ldc);
+            gemm_rows(&a, k, 0, m, &pb_got, &mut c_got, ldc);
+            for (i, (x, y)) in c_got.iter().zip(&c_ref).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "gemm_rows mismatch at {i} for {m}x{n}x{k} ldc={ldc}");
+            }
+            for r in 0..m.saturating_sub(1) {
+                for j in n..ldc {
+                    assert_eq!(
+                        c_got[r * ldc + j].to_bits(),
+                        sentinel.to_bits(),
+                        "gemm_rows clobbered stride padding at ({r},{j})"
+                    );
+                }
+            }
+        }
     }
 }

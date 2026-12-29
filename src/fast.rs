@@ -1,10 +1,12 @@
-//! High-performance CPU kernels for Burn 0.22.1: cached `Linear` GEMM, batched matmul, NEON / SIMD polynomial
-//! `exp` / `log` / `tanh` / `sigmoid`, `softmax`, and fused activations / normalizations (SwooshL/R, BiasNorm,
-//! Bypass, GLU, exact-erf GELU, LayerNorm, layer-scale residual).
+//! High-performance CPU kernels for Burn 0.22.1: cached `Linear` and `Conv2d` execution, strided/transposed
+//! `sgemm*`, batched matmul, scaled dot-product attention, NEON / SIMD polynomial `exp` / `log` / `tanh` /
+//! `sigmoid`, `softmax`, folded inference `BatchNorm`, and fused activations / normalizations (ReLU,
+//! HardSigmoid, HardSwish, SiLU, SwooshL/R, BiasNorm, Bypass, GLU, exact-erf GELU, LayerNorm, layer-scale
+//! residual).
 //!
 //! State lives in a [`Ctx`] (typically one `static CTX: Ctx = Ctx::new(..)` per model), so independent models
-//! sharing a process keep separate GEMM choices, thread caps, profile counters, and Linear weight caches.
-//! [`bind_fast!`](crate::bind_fast) generates ergonomic free functions and the `FastExt` trait bound to a `Ctx`.
+//! sharing a process keep separate GEMM choices, thread caps, profile counters, and weight caches.
+//! `bind_fast!` generates ergonomic free functions and the `FastExt` trait bound to a `Ctx`.
 //!
 //! GEMM backends:
 //! - Apple Accelerate (`cblas_sgemm` / `cblas_sgemv`) when feature `accelerate` is enabled on Apple targets and
@@ -15,14 +17,74 @@
 //!   Linear weights and optional INT8 attention matmuls (`BURN_FAST_GEMM=sdot`).
 #![allow(clippy::excessive_precision, clippy::type_complexity)]
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "burn")]
+use std::sync::{Arc, RwLock};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Once, OnceLock, RwLock},
+    sync::{Mutex, Once, OnceLock},
 };
 
+#[cfg(feature = "burn")]
 use burn::tensor::{DType, Device, Tensor, TensorData};
 
-use crate::{pack::PackedQ4, pack8::PackedQ8, prof, qgemm, sgemm_neon};
+#[cfg(feature = "burn")]
+use crate::{conv2d::Conv2dW, pack::PackedQ4, pack8::PackedQ8};
+use crate::{prof, qgemm, sgemm_neon};
+
+thread_local! {
+    static BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct BypassGuard(bool);
+
+impl Drop for BypassGuard {
+    fn drop(&mut self) {
+        let _ = BYPASS.try_with(|c| c.set(self.0));
+    }
+}
+
+/// Runs `f` with the fast CPU Burn-op bypass flag set to `bypass`, restoring the prior value even
+/// if `f` panics/unwinds. When bypassed, fast Burn ops delegate directly to Burn's native ops for
+/// clean A/B accuracy and latency verification.
+///
+/// Note: bypassing is invalid on modules whose weights were replaced with 1-element placeholders
+/// by `Ctx::take_linears`, `Ctx::take_linears_tracked`, `Ctx::take_packed`, or `Ctx::take_conv2ds`,
+/// because Burn's native `Linear::forward` / `Conv2d::forward` would read the placeholders and
+/// panic on shape mismatch.
+pub fn with_bypass<R>(bypass: bool, f: impl FnOnce() -> R) -> R {
+    let prev = BYPASS.with(|c| c.replace(bypass));
+    let _guard = BypassGuard(prev);
+    f()
+}
+
+/// Returns `true` when fast CPU Burn ops are bypassed on the current thread.
+#[inline]
+pub fn is_bypassed() -> bool {
+    BYPASS.with(std::cell::Cell::get)
+}
+
+#[cfg(feature = "burn")]
+#[inline]
+fn is_cpu_host_device(device: &Device) -> bool {
+    use burn::backend::{Device as BackendDevice, DispatchDeviceId};
+    if device.is_autodiff() {
+        return false;
+    }
+    let backend_id = device.as_dispatch().to_id().type_id >> 8;
+    backend_id == u16::from(DispatchDeviceId::Flex) || backend_id == u16::from(DispatchDeviceId::NdArray)
+}
+
+#[cfg(all(feature = "burn", feature = "flex"))]
+#[inline]
+fn is_flex_device(device: &Device) -> bool {
+    !device.is_autodiff() && *device == Device::flex()
+}
+
+#[cfg(feature = "burn")]
+#[inline]
+fn should_bypass<const D: usize>(t: &Tensor<D>) -> bool {
+    is_bypassed() || !is_cpu_host_device(&t.device())
+}
 
 /// Default GEMM kind per platform: `"sdot"` on Android (INT8 dot product for packed weights, NEON 8x12 for f32),
 /// `"crate"` elsewhere (Apple Accelerate still takes precedence when enabled).
@@ -87,6 +149,21 @@ impl Defaults {
             fine_chunks: true,
         }
     }
+
+    /// Vision / OCR CNN CPU defaults: f32 GEMM (`neon` on Android, `gemm` crate elsewhere, Apple Accelerate
+    /// when `accelerate = true`), f32 attention, no static int8 quantization, exact Swoosh, fine element-wise chunks.
+    pub const fn ocr(accelerate: bool) -> Self {
+        Defaults {
+            accelerate,
+            gemm: if cfg!(target_os = "android") { "neon" } else { "crate" },
+            attn: "f32",
+            w8: 0,
+            swoosh_softplus: false,
+            bmm_row_split: false,
+            profile: false,
+            fine_chunks: true,
+        }
+    }
 }
 
 impl Default for Defaults {
@@ -107,11 +184,76 @@ type MmProf = Mutex<HashMap<MmShape, (u64, u64)>>;
 type LinProf = Mutex<HashMap<LinShape, (u64, u64)>>;
 type CheckStats = Mutex<HashMap<(usize, usize), (u64, f64, f64, f64)>>;
 
-/// One model's fast-path state: settings, counters, and Linear weight cache.
+/// Zero-cost opt-in per-op vision/OCR profiler (`BURN_FAST_OCR_PROF=1`).
+/// When disabled (or on `wasm32`), `ocr_prof_start()` performs a single relaxed check and returns `None`.
+struct OcrProf {
+    ns: [AtomicU64; 9],
+    calls: [AtomicU64; 9],
+}
+
+impl OcrProf {
+    const NAMES: [&'static str; 9] =
+        ["conv_1x1", "conv_dw", "conv_small", "conv_gen", "gelu", "relu", "hsig_hswish", "bn_ln_silu", "linear_attn"];
+
+    const fn new() -> Self {
+        Self { ns: [const { AtomicU64::new(0) }; 9], calls: [const { AtomicU64::new(0) }; 9] }
+    }
+
+    fn reset(&self) {
+        for i in 0..9 {
+            self.ns[i].store(0, Ordering::Relaxed);
+            self.calls[i].store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn summary(&self) -> String {
+        use std::fmt::Write as _;
+        let mut total_ns = 0u64;
+        let mut rows = [(0u64, 0u64); 9];
+        for i in 0..9 {
+            let n = self.ns[i].load(Ordering::Relaxed);
+            let c = self.calls[i].load(Ordering::Relaxed);
+            rows[i] = (n, c);
+            total_ns = total_ns.saturating_add(n);
+        }
+        let mut out = String::new();
+        let _ = writeln!(out, "BURN_FAST_OCR_PROF breakdown (total {:.2} ms):", total_ns as f64 / 1e6);
+        for (i, &(ns, calls)) in rows.iter().enumerate() {
+            if calls == 0 {
+                continue;
+            }
+            let pct = if total_ns > 0 { (ns as f64) * 100.0 / (total_ns as f64) } else { 0.0 };
+            let _ = writeln!(
+                out,
+                "  {:12} : {:7.2} ms  ({:5.1}%, {:4} calls)",
+                Self::NAMES[i],
+                ns as f64 / 1e6,
+                pct,
+                calls
+            );
+        }
+        out
+    }
+}
+
+#[cfg(feature = "burn")]
+pub(crate) struct OcrProfToken {
+    #[cfg(not(target_family = "wasm"))]
+    t0: std::time::Instant,
+}
+
+#[cfg(all(feature = "burn", not(target_family = "wasm")))]
+#[inline]
+fn ocr_prof_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BURN_FAST_OCR_PROF").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// One model's fast-path state: settings, counters, and weight caches.
 pub struct Ctx {
     d: Defaults,
     accel: OnceLock<bool>,
-    /// sgemm calls (Linear and matmul), for tests and benchmarks.
+    /// sgemm calls (Linear, Conv2d, and matmul), for tests and benchmarks.
     pub gemm_calls: AtomicUsize,
     split: AtomicBool,
     /// Row blocks per thread in the split path (`1` = one equal block per thread).
@@ -127,7 +269,7 @@ pub struct Ctx {
     attn_min_k: AtomicUsize,
     attn_min_n: AtomicUsize,
     max_threads: AtomicUsize,
-    /// Time spent in [`Ctx::linear`] and [`Ctx::fmatmul`] (ns, all callers summed).
+    /// Time spent in `Ctx::linear` and `Ctx::fmatmul` (ns, all callers summed).
     pub linear_ns: AtomicU64,
     pub matmul_ns: AtomicU64,
     /// Part of `matmul_ns` spent converting operands/results between Burn tensors and host vectors.
@@ -143,7 +285,17 @@ pub struct Ctx {
     w8: AtomicU8,
     w8_env: Once,
     w8_cal: AtomicBool,
+    #[cfg(feature = "burn")]
     cache: OnceLock<RwLock<HashMap<u64, W>>>,
+    #[cfg(feature = "burn")]
+    conv_cache: OnceLock<RwLock<HashMap<u64, Arc<Conv2dW>>>>,
+    #[cfg(feature = "burn")]
+    bias4_cache: OnceLock<RwLock<HashMap<u64, Arc<[f32]>>>>,
+    #[cfg(feature = "burn")]
+    bn_cache: OnceLock<RwLock<HashMap<u64, Arc<BnW>>>>,
+    #[cfg(feature = "burn")]
+    ln_cache: OnceLock<RwLock<HashMap<(u64, u64, u64), Arc<LnRawW>>>>,
+    ocr_prof: OcrProf,
 }
 
 impl Ctx {
@@ -176,8 +328,50 @@ impl Ctx {
             w8: AtomicU8::new(d.w8),
             w8_env: Once::new(),
             w8_cal: AtomicBool::new(false),
+            #[cfg(feature = "burn")]
             cache: OnceLock::new(),
+            #[cfg(feature = "burn")]
+            conv_cache: OnceLock::new(),
+            #[cfg(feature = "burn")]
+            bias4_cache: OnceLock::new(),
+            #[cfg(feature = "burn")]
+            bn_cache: OnceLock::new(),
+            #[cfg(feature = "burn")]
+            ln_cache: OnceLock::new(),
+            ocr_prof: OcrProf::new(),
         }
+    }
+
+    #[cfg(feature = "burn")]
+    #[inline]
+    pub(crate) fn ocr_prof_start(&self) -> Option<OcrProfToken> {
+        #[cfg(not(target_family = "wasm"))]
+        if ocr_prof_enabled() {
+            return Some(OcrProfToken { t0: std::time::Instant::now() });
+        }
+        None
+    }
+
+    #[cfg(feature = "burn")]
+    #[inline]
+    pub(crate) fn record_ocr_prof(&self, idx: usize, t0: Option<OcrProfToken>) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(OcrProfToken { t0 }) = t0 {
+            self.ocr_prof.ns[idx].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            self.ocr_prof.calls[idx].fetch_add(1, Ordering::Relaxed);
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = (idx, t0);
+    }
+
+    /// Reset opt-in `BURN_FAST_OCR_PROF=1` per-op timing & call counters.
+    pub fn reset_ocr_prof(&self) {
+        self.ocr_prof.reset();
+    }
+
+    /// Format the opt-in `BURN_FAST_OCR_PROF=1` per-op timing & call breakdown.
+    pub fn ocr_prof_summary(&self) -> String {
+        self.ocr_prof.summary()
     }
 
     pub fn defaults(&self) -> Defaults {
@@ -322,9 +516,17 @@ impl Ctx {
     }
 
     fn threads(&self) -> usize {
-        rayon::current_num_threads().min(self.max_threads.load(Ordering::Relaxed)).max(1)
+        #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+        {
+            1
+        }
+        #[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
+        {
+            rayon::current_num_threads().min(self.max_threads.load(Ordering::Relaxed)).max(1)
+        }
     }
 
+    #[cfg(feature = "burn")]
     fn neon_mode(&self) -> bool {
         !self.accel() && self.neon.load(Ordering::Relaxed)
     }
@@ -335,6 +537,7 @@ impl Ctx {
 
     // ---------------- profiles and diagnostics ----------------
 
+    #[cfg(feature = "burn")]
     #[inline]
     fn scope(&self, i: usize) -> Option<prof::Scope> {
         if self.d.profile { prof::scope(i) } else { None }
@@ -430,6 +633,7 @@ impl Ctx {
     }
 
     /// Builds static int8 copies of every packed Linear for the active mode now and returns `(linears, bytes)`.
+    #[cfg(feature = "burn")]
     pub fn prepare_w8(&self) -> (usize, usize) {
         let mode = self.w8_mode();
         let ws: Vec<W> =
@@ -443,13 +647,35 @@ impl Ctx {
         (ws.len(), bytes)
     }
 
-    // ---------------- Linear weight cache ----------------
+    // ---------------- weight & parameter caches ----------------
 
+    #[cfg(feature = "burn")]
     fn lin_cache(&self) -> &RwLock<HashMap<u64, W>> {
         self.cache.get_or_init(Default::default)
     }
 
+    #[cfg(feature = "burn")]
+    fn conv2d_cache(&self) -> &RwLock<HashMap<u64, Arc<Conv2dW>>> {
+        self.conv_cache.get_or_init(Default::default)
+    }
+
+    #[cfg(feature = "burn")]
+    fn bias4_cache(&self) -> &RwLock<HashMap<u64, Arc<[f32]>>> {
+        self.bias4_cache.get_or_init(Default::default)
+    }
+
+    #[cfg(feature = "burn")]
+    fn bn_cache(&self) -> &RwLock<HashMap<u64, Arc<BnW>>> {
+        self.bn_cache.get_or_init(Default::default)
+    }
+
+    #[cfg(feature = "burn")]
+    fn ln_cache(&self) -> &RwLock<HashMap<(u64, u64, u64), Arc<LnRawW>>> {
+        self.ln_cache.get_or_init(Default::default)
+    }
+
     /// Bytes held by the Linear weight cache: `(f32_bytes_incl_neon_and_bias, packed_int4_bytes)`.
+    #[cfg(feature = "burn")]
     pub fn cache_bytes(&self) -> (usize, usize) {
         let c = self.lin_cache().read().unwrap();
         c.values().fold((0, 0), |(f, q), w| {
@@ -460,16 +686,79 @@ impl Ctx {
         })
     }
 
+    /// Bytes held by the Conv2d weight cache (weights + optional 1D biases).
+    #[cfg(feature = "burn")]
+    pub fn conv_cache_bytes(&self) -> usize {
+        self.conv_cache
+            .get()
+            .map_or(0, |m| m.read().unwrap_or_else(|e| e.into_inner()).values().map(|w| w.bytes()).sum())
+    }
+
     /// Bytes held by packed int8 Linear weights (values + block scales).
+    #[cfg(feature = "burn")]
     pub fn cache_bytes_int8(&self) -> usize {
         self.lin_cache().read().unwrap().values().map(|w| w.q8.as_ref().map_or(0, |p| p.size())).sum()
     }
 
-    /// Empties this context's Linear weight cache without affecting other contexts.
-    pub fn clear_cache(&self) {
-        self.lin_cache().write().unwrap().clear();
+    /// Evict specific parameter IDs (returned by [`Ctx::take_linears_tracked`] / [`Ctx::take_conv2ds`] or
+    /// lazily cached `BatchNorm` / `LayerNorm` / 4D bias params) from all caches in this context.
+    #[cfg(feature = "burn")]
+    pub fn evict_params(&self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(m) = self.cache.get() {
+            let mut g = m.write().unwrap_or_else(|e| e.into_inner());
+            for id in ids {
+                g.remove(id);
+            }
+        }
+        if let Some(m) = self.conv_cache.get() {
+            let mut g = m.write().unwrap_or_else(|e| e.into_inner());
+            for id in ids {
+                g.remove(id);
+            }
+        }
+        if let Some(m) = self.bias4_cache.get() {
+            let mut g = m.write().unwrap_or_else(|e| e.into_inner());
+            for id in ids {
+                g.remove(id);
+            }
+        }
+        if let Some(m) = self.bn_cache.get() {
+            let mut g = m.write().unwrap_or_else(|e| e.into_inner());
+            for id in ids {
+                g.remove(id);
+            }
+        }
+        if let Some(m) = self.ln_cache.get() {
+            let id_set: std::collections::HashSet<u64> = ids.iter().copied().collect();
+            let mut g = m.write().unwrap_or_else(|e| e.into_inner());
+            g.retain(|&(e, ga, b), _| !id_set.contains(&e) && !id_set.contains(&ga) && !id_set.contains(&b));
+        }
     }
 
+    /// Empties all weight/parameter caches in this context without affecting other contexts.
+    #[cfg(feature = "burn")]
+    pub fn clear_cache(&self) {
+        if let Some(m) = self.cache.get() {
+            m.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if let Some(m) = self.conv_cache.get() {
+            m.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if let Some(m) = self.bias4_cache.get() {
+            m.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if let Some(m) = self.bn_cache.get() {
+            m.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if let Some(m) = self.ln_cache.get() {
+            m.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    #[cfg(feature = "burn")]
     fn make_w(&self, w: Vec<f32>, b: Option<Vec<f32>>, k: usize, n: usize) -> W {
         if self.neon_mode() {
             let packed = OnceLock::new();
@@ -492,7 +781,11 @@ impl Ctx {
             return;
         }
         #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
-        if self.accel() {
+        if self.accel()
+            && m <= std::ffi::c_int::MAX as usize
+            && n <= std::ffi::c_int::MAX as usize
+            && k <= std::ffi::c_int::MAX as usize
+        {
             apple::sgemm(m, n, k, a, b, c);
             return;
         }
@@ -539,7 +832,11 @@ impl Ctx {
             return;
         }
         #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
-        if self.accel() {
+        if self.accel()
+            && m <= std::ffi::c_int::MAX as usize
+            && n <= std::ffi::c_int::MAX as usize
+            && k <= std::ffi::c_int::MAX as usize
+        {
             apple::sgemm_ex(m, n, k, 1.0, a, bt, true, 0.0, c);
             return;
         }
@@ -601,7 +898,11 @@ impl Ctx {
             return;
         }
         #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
-        if self.accel() {
+        if self.accel()
+            && m <= std::ffi::c_int::MAX as usize
+            && n <= std::ffi::c_int::MAX as usize
+            && k <= std::ffi::c_int::MAX as usize
+        {
             apple::sgemm_ex(m, n, k, alpha, a, b, false, beta, c);
             return;
         }
@@ -668,7 +969,7 @@ impl Ctx {
         if self.split.load(Ordering::Relaxed) && t > 1 && m >= 32 * t {
             use rayon::prelude::*;
             self.region();
-            let rows = m.div_ceil(t * self.split_blocks.load(Ordering::Relaxed)).max(16);
+            let rows = m.div_ceil(t.saturating_mul(self.split_blocks.load(Ordering::Relaxed))).max(16);
             c[..mn].par_chunks_mut(rows * n).enumerate().for_each(|(i, cc)| {
                 let r0 = i * rows;
                 let mm = cc.len() / n;
@@ -694,7 +995,7 @@ impl Ctx {
         if self.split.load(Ordering::Relaxed) && t > 1 && m >= 32 * t {
             use rayon::prelude::*;
             self.region();
-            let rows = m.div_ceil(t * self.split_blocks.load(Ordering::Relaxed)).max(16);
+            let rows = m.div_ceil(t.saturating_mul(self.split_blocks.load(Ordering::Relaxed))).max(16);
             c[..mn].par_chunks_mut(rows * n).enumerate().for_each(|(i, cc)| {
                 let r0 = i * rows;
                 let mm = cc.len() / n;
@@ -721,7 +1022,7 @@ impl Ctx {
         if self.split.load(Ordering::Relaxed) && t > 1 && m >= 32 * t {
             use rayon::prelude::*;
             self.region();
-            let rows = m.div_ceil(t * self.split_blocks.load(Ordering::Relaxed)).max(16);
+            let rows = m.div_ceil(t.saturating_mul(self.split_blocks.load(Ordering::Relaxed))).max(16);
             c[..mn].par_chunks_mut(rows * n).enumerate().for_each(|(i, cc)| {
                 let r0 = i * rows;
                 let mm = cc.len() / n;
@@ -732,12 +1033,106 @@ impl Ctx {
         }
     }
 
+    /// `C(m x n) = A(m x k) * B(k x n)`, all row-major and dense, with caller-controlled parallelism.
+    pub fn sgemm_nn(&self, m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32], par: bool) {
+        assert!(m.checked_mul(k).is_some_and(|mk| a.len() >= mk), "sgemm_nn: a length too small or m*k overflow");
+        assert!(k.checked_mul(n).is_some_and(|kn| b.len() >= kn), "sgemm_nn: b length too small or k*n overflow");
+        assert!(m.checked_mul(n).is_some_and(|mn| c.len() >= mn), "sgemm_nn: c length too small or m*n overflow");
+        if m == 0 || n == 0 {
+            return;
+        }
+        self.gemm_calls.fetch_add(1, Ordering::Relaxed);
+        let _p = if self.d.profile { prof::gemm(m, n, k) } else { None };
+        self.sgemm_1(m, n, k, a, b, c, par);
+    }
+
+    /// `C(m x n, row stride ldc) = A(m x k, row-major) * B(n x k, row-major)^T`.
+    /// Computes directly from un-transposed `B[n, k]` with caller-controlled parallelism.
+    pub fn sgemm_nt(&self, m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32], ldc: usize, par: bool) {
+        if m == 0 || n == 0 {
+            return;
+        }
+        assert!(ldc >= n, "sgemm_nt: ldc ({ldc}) < n ({n})");
+        assert!(ldc <= isize::MAX as usize, "sgemm_nt: ldc exceeds isize::MAX");
+        assert!(m.checked_mul(k).is_some_and(|mk| a.len() >= mk), "sgemm_nt: a length too small or m*k overflow");
+        assert!(n.checked_mul(k).is_some_and(|nk| b.len() >= nk), "sgemm_nt: b length too small or n*k overflow");
+        assert!(
+            (m - 1).checked_mul(ldc).and_then(|v| v.checked_add(n)).is_some_and(|need| c.len() >= need),
+            "sgemm_nt: c length too small or stride overflow"
+        );
+        let c_need = (m - 1) * ldc + n;
+        if k == 0 {
+            for r in 0..m {
+                c[r * ldc..r * ldc + n].fill(0.0);
+            }
+            return;
+        }
+        self.gemm_calls.fetch_add(1, Ordering::Relaxed);
+        let _p = if self.d.profile { prof::gemm(m, n, k) } else { None };
+        #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+        if self.accel()
+            && m <= std::ffi::c_int::MAX as usize
+            && n <= std::ffi::c_int::MAX as usize
+            && k <= std::ffi::c_int::MAX as usize
+            && ldc <= std::ffi::c_int::MAX as usize
+        {
+            apple::sgemm_nt(m, n, k, a, b, c, ldc);
+            return;
+        }
+        if cfg!(target_arch = "aarch64") && self.neon.load(Ordering::Relaxed) {
+            let pb = sgemm_neon::pack_b_t(&b[..n * k], k, n);
+            let t = self.threads();
+            if par && t > 1 && m > sgemm_neon::MR {
+                let rows = m.div_ceil(t).next_multiple_of(sgemm_neon::MR);
+                if rows < m {
+                    use rayon::prelude::*;
+                    c[..c_need].par_chunks_mut(rows * ldc).enumerate().for_each(|(i, cc)| {
+                        let r0 = i * rows;
+                        let mm = (m - r0).min(rows);
+                        sgemm_neon::gemm_rows(&a[r0 * k..], k, 0, mm, &pb, cc, ldc);
+                    });
+                    return;
+                }
+            }
+            sgemm_neon::gemm_rows(a, k, 0, m, &pb, c, ldc);
+            return;
+        }
+        let t = self.threads();
+        let p = if par && t > 1 { gemm::Parallelism::Rayon(t) } else { gemm::Parallelism::None };
+        // SAFETY: `a` holds `>= m*k` floats (row-major, stride `k`), `b` holds `>= n*k` floats (row-major `n x k`,
+        // read as transposed `k x n` with `rhs_cs = k` and `rhs_rs = 1`), and `c` holds `>= (m - 1) * ldc + n`
+        // floats with `ldc >= n` and `ldc <= isize::MAX` (all verified above).
+        unsafe {
+            gemm::gemm(
+                m,
+                n,
+                k,
+                c.as_mut_ptr(),
+                1,
+                ldc as isize,
+                false,
+                a.as_ptr(),
+                1,
+                k as isize,
+                b.as_ptr(),
+                k as isize,
+                1,
+                0.0f32,
+                1.0f32,
+                false,
+                false,
+                false,
+                p,
+            )
+        };
+    }
+
     // ---------------- host buffers ----------------
 
-    #[cfg(feature = "flex")]
+    #[cfg(all(feature = "burn", feature = "flex"))]
     fn host_gather<const D: usize>(&self, t: Tensor<D>, dims: [usize; D]) -> Result<Vec<f32>, Tensor<D>> {
         use burn::backend::flex::{Flex, FlexTensor};
-        if host_copy() {
+        if host_copy() || !is_flex_device(&t.device()) {
             return Err(t);
         }
         let ft: FlexTensor = t.try_into_primitive::<Flex>().expect("flex build: tensor lives on Flex");
@@ -795,11 +1190,65 @@ impl Ctx {
         Ok(out)
     }
 
-    #[cfg(not(feature = "flex"))]
+    #[cfg(all(feature = "burn", not(feature = "flex")))]
     fn host_gather<const D: usize>(&self, t: Tensor<D>, _dims: [usize; D]) -> Result<Vec<f32>, Tensor<D>> {
         Err(t)
     }
 
+    /// Borrow read-only contiguous `f32` data of a Burn tensor with zero copies on Flex when
+    /// already contiguous (even if `refcount > 1`, e.g. residual skip connections).
+    #[cfg(all(feature = "burn", feature = "flex"))]
+    fn with_host_ro<const D: usize, R>(&self, t: Tensor<D>, f: impl FnOnce(&[f32], [usize; D], &Device) -> R) -> R {
+        use burn::backend::flex::Flex;
+        let device = t.device();
+        let dims = t.dims();
+        if !host_copy() && is_flex_device(&device) {
+            let ft = t.try_into_primitive::<Flex>().expect("flex build: tensor lives on Flex");
+            if ft.dtype() == DType::F32 {
+                if let Some((s, e)) = ft.layout().contiguous_offsets() {
+                    let out = f(&ft.storage::<f32>()[s..e], dims, &device);
+                    drop(ft);
+                    return out;
+                }
+                let ft_c = ft.to_contiguous();
+                drop(ft);
+                let (s, e) = ft_c.layout().contiguous_offsets().expect("to_contiguous yields contiguous layout");
+                let out = f(&ft_c.storage::<f32>()[s..e], dims, &device);
+                drop(ft_c);
+                return out;
+            }
+            let (v, _, _) = self.host(Tensor::<D>::from_primitive::<Flex>(ft));
+            return f(&v, dims, &device);
+        }
+        let (v, _, _) = self.host(t);
+        f(&v, dims, &device)
+    }
+
+    #[cfg(all(feature = "burn", not(feature = "flex")))]
+    fn with_host_ro<const D: usize, R>(&self, t: Tensor<D>, f: impl FnOnce(&[f32], [usize; D], &Device) -> R) -> R {
+        let (v, dims, device) = self.host(t);
+        f(&v, dims, &device)
+    }
+
+    /// Wrap an owned `Vec<f32>` directly into a contiguous `FlexTensor` (zero `TensorData` bounce)
+    /// when targeting Flex, falling back to [`Ctx::dev`] on other devices.
+    #[cfg(all(feature = "burn", feature = "flex"))]
+    fn dev_vec<const D: usize>(&self, v: Vec<f32>, dims: [usize; D], device: &Device) -> Tensor<D> {
+        use burn::backend::flex::{Flex, FlexTensor, Layout};
+        if is_flex_device(device) {
+            let ft = FlexTensor::new(burn::tensor::Bytes::from_elems(v), Layout::contiguous(dims.into()), DType::F32);
+            Tensor::from_primitive::<Flex>(ft)
+        } else {
+            self.dev(v, dims, device)
+        }
+    }
+
+    #[cfg(all(feature = "burn", not(feature = "flex")))]
+    fn dev_vec<const D: usize>(&self, v: Vec<f32>, dims: [usize; D], device: &Device) -> Tensor<D> {
+        self.dev(v, dims, device)
+    }
+
+    #[cfg(feature = "burn")]
     fn host<const D: usize>(&self, t: Tensor<D>) -> (HostBuf, [usize; D], Device) {
         let _p = self.scope(prof::COPY_IN);
         let device = t.device();
@@ -822,6 +1271,7 @@ impl Ctx {
         (HostBuf::Vec(v), dims, device)
     }
 
+    #[cfg(feature = "burn")]
     fn dev<const D: usize>(&self, v: impl Into<HostBuf>, dims: [usize; D], device: &Device) -> Tensor<D> {
         let _p = self.scope(prof::COPY_OUT);
         match v.into() {
@@ -833,8 +1283,13 @@ impl Ctx {
     // ---------------- Linear ----------------
 
     /// `Linear::forward` (`y = x W + b`, `W: [d_in, d_out]`) through one GEMM; weights cached per weight `ParamId`.
+    #[cfg(feature = "burn")]
     pub fn linear<const D: usize>(&self, l: &burn::nn::Linear, x: Tensor<D>) -> Tensor<D> {
+        if should_bypass(&x) {
+            return l.forward(x);
+        }
         let _t = Timer::start(&self.linear_ns);
+        let _ocr_t = self.ocr_prof_start();
         let key = l.weight.id.val();
         let cached = self.lin_cache().read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
         let w = match cached {
@@ -865,18 +1320,20 @@ impl Ctx {
             qgemm::with_parallel(par, || self.linear_sdot(&w, &xv, rows, &mut y));
             biased = true;
         } else if packed {
-            SCRATCH.with(|s| {
-                let mut s = s.borrow_mut();
-                s.resize(k * n, 0.0);
-                w.dequantize_into(&mut s[..k * n]);
-                if self.neon_mode() {
-                    self.gemm_calls.fetch_add(1, Ordering::Relaxed);
-                    let pb = sgemm_neon::pack_b(&s[..k * n], k, n, n);
-                    sgemm_neon::gemm(&xv, rows, &pb, &mut y, par);
-                } else {
-                    self.sgemm(rows, n, k, &xv, &s[..k * n], &mut y);
-                }
-            });
+            let kn = k.checked_mul(n).expect("linear: k*n overflow");
+            let mut s_guard = VecScratchGuard::take(&SCRATCH);
+            let s = &mut s_guard.buf;
+            if s.len() < kn {
+                s.resize(kn, 0.0);
+            }
+            w.dequantize_into(&mut s[..kn]);
+            if self.neon_mode() {
+                self.gemm_calls.fetch_add(1, Ordering::Relaxed);
+                let pb = sgemm_neon::pack_b(&s[..kn], k, n, n);
+                sgemm_neon::gemm(&xv, rows, &pb, &mut y, par);
+            } else {
+                self.sgemm(rows, n, k, &xv, &s[..kn], &mut y);
+            }
         } else if self.neon_mode() {
             self.gemm_calls.fetch_add(1, Ordering::Relaxed);
             let pb = w.packed.get_or_init(|| sgemm_neon::pack_b(w.w.as_ref().unwrap(), k, n, n));
@@ -901,9 +1358,12 @@ impl Ctx {
             e.0 += 1;
             e.1 += ns;
         }
-        self.dev(y, od, &device)
+        let out = self.dev(y, od, &device);
+        self.record_ocr_prof(8, _ocr_t);
+        out
     }
 
+    #[cfg(feature = "burn")]
     fn linear_sdot(&self, w: &LinW, xv: &[f32], rows: usize, y: &mut [f32]) {
         let (k, n) = (w.k, w.n);
         self.gemm_calls.fetch_add(1, Ordering::Relaxed);
@@ -967,21 +1427,40 @@ impl Ctx {
 
     /// Moves every `Linear`'s weight/bias out of the Burn module into the GEMM cache and leaves a 1-element
     /// placeholder so weights are held once. `BURN_FAST_TAKE=0` leaves the module unchanged.
+    #[cfg(feature = "burn")]
     pub fn take_linears<M: burn::module::Module>(&self, m: M) -> M {
+        self.take_linears_tracked(m).0
+    }
+
+    /// Like [`Ctx::take_linears`], also returning the cached weight `ParamId`s so the caller can later call
+    /// [`Ctx::evict_params`] on drop (RAII cache cleanup). `BURN_FAST_TAKE=0` leaves the module unchanged.
+    #[cfg(feature = "burn")]
+    pub fn take_linears_tracked<M: burn::module::Module>(&self, m: M) -> (M, Vec<u64>) {
         if std::env::var("BURN_FAST_TAKE").map(|v| v == "0").unwrap_or(false) {
-            return m;
+            return (m, Vec::new());
         }
-        self.take_packed(m, &mut HashMap::new(), &mut HashMap::new())
+        self.take_packed_tracked(m, &mut HashMap::new(), &mut HashMap::new())
     }
 
     /// [`Ctx::take_linears`], taking packed INT4 / INT8 weights from `q4` / `q8` without materializing lazy
     /// Burn parameters. Matched entries are removed; remaining entries were not `Linear` weights.
+    #[cfg(feature = "burn")]
     pub fn take_packed<M: burn::module::Module>(
         &self,
         m: M,
         q4: &mut HashMap<String, PackedQ4>,
         q8: &mut HashMap<String, PackedQ8>,
     ) -> M {
+        self.take_packed_tracked(m, q4, q8).0
+    }
+
+    #[cfg(feature = "burn")]
+    fn take_packed_tracked<M: burn::module::Module>(
+        &self,
+        m: M,
+        q4: &mut HashMap<String, PackedQ4>,
+        q8: &mut HashMap<String, PackedQ8>,
+    ) -> (M, Vec<u64>) {
         enum Pend {
             F32(u64, Vec<f32>, usize, usize),
             Q4(u64, PackedQ4),
@@ -1049,7 +1528,8 @@ impl Ctx {
         }
         let mut t = Taker { path: vec![], pend: HashMap::new(), q4, q8 };
         let m = m.map(&mut t);
-        let mut c = self.lin_cache().write().unwrap();
+        let mut ids = Vec::with_capacity(t.pend.len());
+        let mut c = self.lin_cache().write().unwrap_or_else(|e| e.into_inner());
         for (key, (w, b)) in t.pend {
             let w = w.unwrap_or_else(|| panic!("take_linears: bias without weight at {key}"));
             let (id, lw) = match w {
@@ -1066,16 +1546,255 @@ impl Ctx {
             if c.insert(id, lw).is_some() {
                 eprintln!("take_linears: duplicate ParamId {id}");
             }
+            ids.push(id);
         }
         drop(c);
-        m
+        (m, ids)
+    }
+
+    // ---------------- Conv2d weight cache & fast paths ----------------
+
+    /// Moves every `Conv2d`'s weight/bias out of the Burn module into this context's `conv_cache`, replacing the
+    /// Burn parameter tensors with 1-element placeholders so weights live in memory once. Returns `(m, ids)` for
+    /// RAII eviction via [`Ctx::evict_params`]. `BURN_FAST_TAKE=0` leaves the module untouched.
+    #[cfg(feature = "burn")]
+    pub fn take_conv2ds<M: burn::module::Module>(&self, m: M) -> (M, Vec<u64>) {
+        if std::env::var("BURN_FAST_TAKE").map(|v| v == "0").unwrap_or(false) {
+            return (m, Vec::new());
+        }
+        struct ConvTaker {
+            path: Vec<(String, bool)>,
+            pend: HashMap<String, (Option<(u64, Vec<f32>, [usize; 4])>, Option<Vec<f32>>)>,
+        }
+        impl burn::module::ModuleMapper for ConvTaker {
+            fn enter_module(&mut self, name: &str, ty: &str) {
+                self.path.push((name.to_string(), ty == "Struct:Conv2d"));
+            }
+            fn exit_module(&mut self, _name: &str, _ty: &str) {
+                self.path.pop();
+            }
+            fn map_float<const D: usize>(
+                &mut self,
+                p: burn::module::Param<Tensor<D>>,
+            ) -> burn::module::Param<Tensor<D>> {
+                let Some(i) = self.path.iter().rposition(|(_, is_conv)| *is_conv) else {
+                    return p;
+                };
+                let field = self.path[i].0.clone();
+                if !((D == 4 && field == "weight") || (D == 1 && field == "bias")) {
+                    return p;
+                }
+                let key: String = self.path[..i].iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(".");
+                let id = p.id;
+                let t = p.into_value();
+                let t = if matches!(t.dtype(), DType::QFloat(_)) { t.dequantize() } else { t };
+                let device = t.device();
+                let dims = t.dims();
+                let v = t.into_data().convert::<f32>().try_into_vec::<f32>().expect("f32 conv param");
+                let entry = self.pend.entry(key).or_insert((None, None));
+                if D == 4 {
+                    entry.0 = Some((id.val(), v, [dims[0], dims[1], dims[2], dims[3]]));
+                } else {
+                    entry.1 = Some(v);
+                }
+                burn::module::Param::initialized(id, Tensor::<D>::zeros([1usize; D], &device))
+            }
+        }
+        let mut taker = ConvTaker { path: Vec::new(), pend: HashMap::new() };
+        let m = m.map(&mut taker);
+        let mut ids = Vec::with_capacity(taker.pend.len());
+        let mut cache = self.conv2d_cache().write().unwrap_or_else(|e| e.into_inner());
+        for (key, (w_opt, b_opt)) in taker.pend {
+            let (id, wv, [c_out, c_in_g, kh, kw]) =
+                w_opt.unwrap_or_else(|| panic!("take_conv2ds: bias without weight at {key}"));
+            let cw = Arc::new(Conv2dW::new(c_out, c_in_g, kh, kw, wv, b_opt));
+            cache.insert(id, cw);
+            ids.push(id);
+        }
+        drop(cache);
+        (m, ids)
+    }
+
+    #[cfg(feature = "burn")]
+    fn cached_conv2d(&self, c: &burn::nn::conv::Conv2d) -> Arc<Conv2dW> {
+        let key = c.weight.id.val();
+        if let Some(w) = self.conv2d_cache().read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+            return w;
+        }
+        let wt = c.weight.val();
+        let [c_out, c_in_g, kh, kw] = wt.dims();
+        let wv = wt.into_data().convert::<f32>().try_into_vec::<f32>().expect("f32 conv weight");
+        let bv =
+            c.bias.as_ref().map(|b| b.val().into_data().convert::<f32>().try_into_vec::<f32>().expect("f32 conv bias"));
+        let w = Arc::new(Conv2dW::new(c_out, c_in_g, kh, kw, wv, bv));
+        self.conv2d_cache().write().unwrap_or_else(|e| e.into_inner()).insert(key, w.clone());
+        w
+    }
+
+    #[cfg(feature = "burn")]
+    fn cached_bias4(&self, bias: &burn::module::Param<Tensor<4>>) -> Arc<[f32]> {
+        let key = bias.id.val();
+        if let Some(b) = self.bias4_cache().read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+            return b;
+        }
+        let bt = bias.val();
+        let dims = bt.dims();
+        assert!(dims[0] == 1 && dims[2] == 1 && dims[3] == 1, "conv2d_bias: expected [1, C, 1, 1] bias, got {dims:?}");
+        let bv = bt.into_data().convert::<f32>().try_into_vec::<f32>().expect("f32 4D bias");
+        let arc: Arc<[f32]> = Arc::from(bv);
+        self.bias4_cache().write().unwrap_or_else(|e| e.into_inner()).insert(key, arc.clone());
+        arc
+    }
+
+    /// Fast CPU `Conv2d::forward` dispatched across 1x1 pointwise, depthwise, small-channel, and L2-tiled
+    /// general `k x k` kernels. Falls back to Burn on non-CPU devices or when [`with_bypass`] is active.
+    #[cfg(feature = "burn")]
+    pub fn conv2d(&self, c: &burn::nn::conv::Conv2d, x: Tensor<4>) -> Tensor<4> {
+        if should_bypass(&x) {
+            return c.forward(x);
+        }
+        let w = self.cached_conv2d(c);
+        // `burn-nn 0.22.1`'s `Conv2d::forward` computes `PaddingConfig2d::Same` without factoring in dilation.
+        // Pass `pad_dil = [1, 1]` for `Same` so output shape/values stay 100% identical to Burn's `Conv2d::forward`
+        // while still running on cached weights after `take_conv2ds`.
+        let pad_dil = if matches!(c.padding, burn::nn::PaddingConfig2d::Same) { [1, 1] } else { c.dilation };
+        let (out, out_dims, device) = self.with_host_ro(x, |xv, [batch, c_in, in_h, in_w], device| {
+            let (pad_tb, pad_lr) =
+                crate::conv2d::padding_2d_pairs(&c.padding, in_h, in_w, [w.kh, w.kw], c.stride, pad_dil);
+            let params = crate::conv2d::Conv2dParams {
+                batch,
+                c_in,
+                in_h,
+                in_w,
+                stride: c.stride,
+                dilation: c.dilation,
+                groups: c.groups,
+                pad_tb,
+                pad_lr,
+            };
+            let (out, out_dims) = crate::conv2d::conv2d_host(self, xv, &w, w.bias.as_deref(), params, self.threads());
+            (out, out_dims, device.clone())
+        });
+        self.dev_vec(out, out_dims, &device)
+    }
+
+    /// Fast CPU `Conv2d::forward(x) + bias` with an external `[1, C_out, 1, 1]` bias parameter fused into the
+    /// convolution epilogue (eliminates a separate 4D broadcast add pass).
+    #[cfg(feature = "burn")]
+    pub fn conv2d_bias(
+        &self,
+        c: &burn::nn::conv::Conv2d,
+        bias: &burn::module::Param<Tensor<4>>,
+        x: Tensor<4>,
+    ) -> Tensor<4> {
+        if should_bypass(&x) {
+            return c.forward(x).add(bias.val());
+        }
+        let w = self.cached_conv2d(c);
+        let b4 = self.cached_bias4(bias);
+        let combined: Option<Vec<f32>> = w.bias.as_deref().map(|b1| {
+            assert_eq!(b1.len(), b4.len(), "conv2d_bias: conv bias and 4D bias channel mismatch");
+            b1.iter().zip(b4.iter()).map(|(a, b)| a + b).collect()
+        });
+        let eff_bias: &[f32] = combined.as_deref().unwrap_or(&b4);
+        let pad_dil = if matches!(c.padding, burn::nn::PaddingConfig2d::Same) { [1, 1] } else { c.dilation };
+        let (out, out_dims, device) = self.with_host_ro(x, |xv, [batch, c_in, in_h, in_w], device| {
+            let (pad_tb, pad_lr) =
+                crate::conv2d::padding_2d_pairs(&c.padding, in_h, in_w, [w.kh, w.kw], c.stride, pad_dil);
+            let params = crate::conv2d::Conv2dParams {
+                batch,
+                c_in,
+                in_h,
+                in_w,
+                stride: c.stride,
+                dilation: c.dilation,
+                groups: c.groups,
+                pad_tb,
+                pad_lr,
+            };
+            let (out, out_dims) = crate::conv2d::conv2d_host(self, xv, &w, Some(eff_bias), params, self.threads());
+            (out, out_dims, device.clone())
+        });
+        self.dev_vec(out, out_dims, &device)
+    }
+
+    // ---------------- BatchNorm (folded inference affine) ----------------
+
+    /// Fast inference `BatchNorm::forward` for any `[N, C, ...]` tensor (`D >= 2`), pre-folding
+    /// `scale = gamma / sqrt(running_var + eps)` and `shift = beta - running_mean * scale` per channel
+    /// (cached by `bn.gamma.id.val()`) and applying `y = x * scale + shift` in-place.
+    #[cfg(feature = "burn")]
+    pub fn batch_norm<const D: usize>(&self, bn: &burn::nn::BatchNorm, x: Tensor<D>) -> Tensor<D> {
+        if should_bypass(&x) || D < 2 || (x.device().is_autodiff() && bn.training.is_enabled()) {
+            return bn.forward(x);
+        }
+        let _ocr_t = self.ocr_prof_start();
+        let key = bn.gamma.id.val();
+        let cached = self.bn_cache().read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        let bw = match cached {
+            Some(bw) => bw,
+            None => {
+                let gamma = vec1(bn.gamma.val());
+                let beta = vec1(bn.beta.val());
+                let mean = vec1(bn.running_mean.value());
+                let var = vec1(bn.running_var.value());
+                let c = gamma.len();
+                assert!(
+                    beta.len() == c && mean.len() == c && var.len() == c,
+                    "batch_norm: parameter channel lengths mismatch"
+                );
+                let eps = bn.epsilon;
+                let mut scale = Vec::with_capacity(c);
+                let mut shift = Vec::with_capacity(c);
+                for i in 0..c {
+                    let sc = (gamma[i] as f64) / ((var[i] as f64) + eps).sqrt();
+                    let sh = (beta[i] as f64) - (mean[i] as f64) * sc;
+                    scale.push(sc as f32);
+                    shift.push(sh as f32);
+                }
+                let bw = Arc::new(BnW { scale, shift });
+                self.bn_cache().write().unwrap_or_else(|e| e.into_inner()).insert(key, bw.clone());
+                bw
+            }
+        };
+        let (mut v, dims, device) = self.host(x);
+        let c = dims[1];
+        assert_eq!(bw.scale.len(), c, "batch_norm: channel count mismatch");
+        let spatial: usize = dims[2..].iter().product();
+        if spatial == 0 || dims[0] == 0 || c == 0 {
+            let out = self.dev(v, dims, &device);
+            self.record_ocr_prof(7, _ocr_t);
+            return out;
+        }
+        let apply_plane = |(idx, plane): (usize, &mut [f32])| {
+            let ch = idx % c;
+            let sc = bw.scale[ch];
+            let sh = bw.shift[ch];
+            for val in plane.iter_mut() {
+                *val = fmadd(*val, sc, sh);
+            }
+        };
+        let t = self.threads();
+        if t > 1 && v.len() >= 1 << 15 && dims[0] * c > 1 {
+            use rayon::prelude::*;
+            v.par_chunks_exact_mut(spatial).enumerate().for_each(apply_plane);
+        } else {
+            v.chunks_exact_mut(spatial).enumerate().for_each(apply_plane);
+        }
+        let out = self.dev(v, dims, &device);
+        self.record_ocr_prof(7, _ocr_t);
+        out
     }
 
     // ---------------- batched matmul ----------------
 
     /// Batched matmul through one GEMM per batch (`b` or `a` broadcast over batch); optional INT8 path when
     /// [`Ctx::set_attn`] selects `"int8"`.
+    #[cfg(feature = "burn")]
     pub fn fmatmul<const D: usize>(&self, a: Tensor<D>, b: Tensor<D>) -> Tensor<D> {
+        if should_bypass(&a) || should_bypass(&b) {
+            return a.matmul(b);
+        }
         let _t = Timer::start(&self.matmul_ns);
         let _p = self.scope(prof::BMM);
         let (ad, bd) = (a.dims(), b.dims());
@@ -1097,6 +1816,7 @@ impl Ctx {
         };
         let out_len = batch.checked_mul(m).and_then(|v| v.checked_mul(n)).expect("fmatmul: output size overflow");
         let mut c = vec![0f32; out_len];
+        #[cfg(not(target_family = "wasm"))]
         let prof = self.linprof_on.load(Ordering::Relaxed).then(std::time::Instant::now);
         let int8 = self.attn_int8()
             && k >= self.attn_min_k.load(Ordering::Relaxed)
@@ -1119,6 +1839,7 @@ impl Ctx {
         } else {
             self.f32_bmm(&av, &bv, ab, bb, batch, m, k, n, &mut c);
         }
+        #[cfg(not(target_family = "wasm"))]
         if let Some(t0) = prof {
             let mut p = self.mmprof().lock().unwrap();
             let e = p.entry((batch, m, k, n, int8)).or_insert((0, 0));
@@ -1128,6 +1849,7 @@ impl Ctx {
         self.dev(c, od, &device)
     }
 
+    #[cfg(feature = "burn")]
     #[allow(clippy::too_many_arguments)]
     fn f32_bmm(
         &self,
@@ -1182,6 +1904,7 @@ impl Ctx {
     // ---------------- element-wise ----------------
 
     /// Runs `f` over `v`, in parallel chunks when the pool has >1 thread and the tensor is large.
+    #[cfg(feature = "burn")]
     fn map_inplace(&self, v: &mut [f32], f: impl Fn(&mut [f32]) + Sync + Send) {
         let t = self.threads();
         if t > 1 && v.len() >= 1 << 15 {
@@ -1198,6 +1921,7 @@ impl Ctx {
         }
     }
 
+    #[cfg(feature = "burn")]
     fn par_rows(&self, v: &mut [f32], n: usize, rows: impl Fn(&mut [f32]) + Sync + Send) {
         let t = self.threads();
         let nrows = v.len() / n.max(1);
@@ -1211,6 +1935,7 @@ impl Ctx {
         }
     }
 
+    #[cfg(feature = "burn")]
     fn unary<const D: usize>(&self, t: Tensor<D>, f: fn(&mut [f32])) -> Tensor<D> {
         let _p = self.scope(prof::UNARY);
         let (mut v, d, device) = self.host(t);
@@ -1218,23 +1943,39 @@ impl Ctx {
         self.dev(v, d, &device)
     }
 
+    #[cfg(feature = "burn")]
     pub fn fexp<const D: usize>(&self, t: Tensor<D>) -> Tensor<D> {
+        if should_bypass(&t) {
+            return t.exp();
+        }
         self.unary(t, exp_slice)
     }
 
+    #[cfg(feature = "burn")]
     pub fn flog<const D: usize>(&self, t: Tensor<D>) -> Tensor<D> {
+        if should_bypass(&t) {
+            return t.log();
+        }
         self.unary(t, log_slice)
     }
 
+    #[cfg(feature = "burn")]
     pub fn ftanh<const D: usize>(&self, t: Tensor<D>) -> Tensor<D> {
+        if should_bypass(&t) {
+            return t.tanh();
+        }
         self.unary(t, tanh_slice)
     }
 
     /// `x^2` / `x^-0.5` / `x^0.5` fast paths for constant scalar exponents.
+    #[cfg(feature = "burn")]
     pub fn fpow<const D: usize, const E: usize>(&self, t: Tensor<D>, c: Tensor<E>) -> Tensor<D> {
         let cv = c.into_data().convert::<f32>().try_into_vec::<f32>().expect("pow exponent");
         assert_eq!(cv.len(), 1, "fpow: only scalar exponents are supported");
         let e = cv[0];
+        if should_bypass(&t) {
+            return t.powf_scalar(e);
+        }
         let (mut v, d, device) = self.host(t);
         if e == 2.0 {
             self.map_inplace(&mut v, |s: &mut [f32]| s.iter_mut().for_each(|x| *x *= *x));
@@ -1250,6 +1991,7 @@ impl Ctx {
     }
 
     /// `a + b` split across threads on Flex f32 tensors, falling back to Burn's op otherwise.
+    #[cfg(feature = "burn")]
     pub fn fadd<const D: usize>(&self, a: Tensor<D>, b: Tensor<D>) -> Tensor<D> {
         match self.binop_par(a, b, 0) {
             Ok(t) => t,
@@ -1258,6 +2000,7 @@ impl Ctx {
     }
 
     /// `a - b`, as [`Ctx::fadd`].
+    #[cfg(feature = "burn")]
     pub fn fsub<const D: usize>(&self, a: Tensor<D>, b: Tensor<D>) -> Tensor<D> {
         match self.binop_par(a, b, 1) {
             Ok(t) => t,
@@ -1266,6 +2009,7 @@ impl Ctx {
     }
 
     /// `a * b`, as [`Ctx::fadd`].
+    #[cfg(feature = "burn")]
     pub fn fmul<const D: usize>(&self, a: Tensor<D>, b: Tensor<D>) -> Tensor<D> {
         match self.binop_par(a, b, 2) {
             Ok(t) => t,
@@ -1273,7 +2017,7 @@ impl Ctx {
         }
     }
 
-    #[cfg(not(feature = "flex"))]
+    #[cfg(all(feature = "burn", not(feature = "flex")))]
     fn binop_par<const D: usize>(
         &self,
         a: Tensor<D>,
@@ -1283,7 +2027,7 @@ impl Ctx {
         Err((a, b))
     }
 
-    #[cfg(feature = "flex")]
+    #[cfg(all(feature = "burn", feature = "flex"))]
     fn binop_par<const D: usize>(
         &self,
         a: Tensor<D>,
@@ -1293,7 +2037,13 @@ impl Ctx {
         use burn::backend::flex::{Flex, FlexTensor, Layout};
         let (ad, bd) = (a.dims(), b.dims());
         let n: usize = ad.iter().product();
-        if binop_serial() || n < 1 << 15 || (0..D).any(|i| bd[i] != ad[i] && bd[i] != 1) {
+        if binop_serial()
+            || is_bypassed()
+            || !is_flex_device(&a.device())
+            || !is_flex_device(&b.device())
+            || n < 1 << 15
+            || (0..D).any(|i| bd[i] != ad[i] && bd[i] != 1)
+        {
             return Err((a, b));
         }
         let fa: FlexTensor = a.try_into_primitive::<Flex>().expect("flex build: tensor lives on Flex");
@@ -1393,6 +2143,7 @@ impl Ctx {
     }
 
     /// Gathers a strided view into a contiguous buffer in parallel; returns `t` unchanged when already contiguous.
+    #[cfg(feature = "burn")]
     pub fn contig<const D: usize>(&self, t: Tensor<D>) -> Tensor<D> {
         let device = t.device();
         let dims = t.dims();
@@ -1403,22 +2154,121 @@ impl Ctx {
     }
 
     /// Logistic sigmoid.
+    #[cfg(feature = "burn")]
     pub fn sigmoid<const D: usize>(&self, t: Tensor<D>) -> Tensor<D> {
+        if should_bypass(&t) {
+            return burn::tensor::activation::sigmoid(t);
+        }
+        let _ocr_t = self.ocr_prof_start();
         let _p = self.scope(prof::SIGMOID);
         let (mut v, d, device) = self.host(t);
         self.map_inplace(&mut v, sigmoid_slice);
-        self.dev(v, d, &device)
+        let out = self.dev(v, d, &device);
+        self.record_ocr_prof(7, _ocr_t);
+        out
+    }
+
+    /// ReLU (`max(x, 0)`) in 1 in-place pass on `HostBuf`.
+    #[cfg(feature = "burn")]
+    pub fn relu<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
+        if should_bypass(&x) {
+            return burn::tensor::activation::relu(x);
+        }
+        let _ocr_t = self.ocr_prof_start();
+        let _p = self.scope(prof::UNARY);
+        let (mut v, d, device) = self.host(x);
+        self.map_inplace(&mut v, |s: &mut [f32]| {
+            for val in s.iter_mut() {
+                *val = val.max(0.0);
+            }
+        });
+        let out = self.dev(v, d, &device);
+        self.record_ocr_prof(5, _ocr_t);
+        out
+    }
+
+    /// HardSigmoid (`clamp(alpha * x + beta, 0, 1)`) in 1 in-place pass on `HostBuf`.
+    #[cfg(feature = "burn")]
+    pub fn hard_sigmoid<const D: usize>(&self, x: Tensor<D>, alpha: f64, beta: f64) -> Tensor<D> {
+        if should_bypass(&x) {
+            return x.mul_scalar(alpha).add_scalar(beta).clamp(0.0, 1.0);
+        }
+        let _ocr_t = self.ocr_prof_start();
+        let _p = self.scope(prof::UNARY);
+        let (a, b) = (alpha as f32, beta as f32);
+        let (mut v, d, device) = self.host(x);
+        self.map_inplace(&mut v, |s: &mut [f32]| {
+            for val in s.iter_mut() {
+                *val = fmadd(*val, a, b).clamp(0.0, 1.0);
+            }
+        });
+        let out = self.dev(v, d, &device);
+        self.record_ocr_prof(6, _ocr_t);
+        out
+    }
+
+    /// HardSwish (`x * clamp(alpha * x + beta, 0, 1)`) in 1 in-place pass on `HostBuf`.
+    #[cfg(feature = "burn")]
+    pub fn hard_swish<const D: usize>(&self, x: Tensor<D>, alpha: f64, beta: f64) -> Tensor<D> {
+        if should_bypass(&x) {
+            return x.clone().mul(x.mul_scalar(alpha).add_scalar(beta).clamp(0.0, 1.0));
+        }
+        let _ocr_t = self.ocr_prof_start();
+        let _p = self.scope(prof::UNARY);
+        let (a, b) = (alpha as f32, beta as f32);
+        let (mut v, d, device) = self.host(x);
+        self.map_inplace(&mut v, |s: &mut [f32]| {
+            for val in s.iter_mut() {
+                *val *= fmadd(*val, a, b).clamp(0.0, 1.0);
+            }
+        });
+        let out = self.dev(v, d, &device);
+        self.record_ocr_prof(6, _ocr_t);
+        out
+    }
+
+    /// SiLU (`x * sigmoid(x)`) in 1 in-place pass on `HostBuf` using tiled 256-float [`sigmoid_slice`].
+    #[cfg(feature = "burn")]
+    pub fn silu<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
+        if should_bypass(&x) {
+            return burn::tensor::activation::silu(x);
+        }
+        let _ocr_t = self.ocr_prof_start();
+        let _p = self.scope(prof::SIGMOID);
+        let (mut v, d, device) = self.host(x);
+        self.map_inplace(&mut v, |s: &mut [f32]| {
+            const B: usize = 256;
+            let mut tmp = [0f32; B];
+            for blk in s.chunks_mut(B) {
+                let k = blk.len();
+                tmp[..k].copy_from_slice(blk);
+                sigmoid_slice(&mut tmp[..k]);
+                for (xv, &sig) in blk.iter_mut().zip(&tmp[..k]) {
+                    *xv *= sig;
+                }
+            }
+        });
+        let out = self.dev(v, d, &device);
+        self.record_ocr_prof(7, _ocr_t);
+        out
     }
 
     /// Softmax along `dim` (vectorised when `dim` is the last axis).
+    #[cfg(feature = "burn")]
     pub fn softmax<const D: usize>(&self, t: Tensor<D>, dim: usize) -> Tensor<D> {
-        let _timer = OpTimer::start(&self.op_ns[4]);
-        if dim != D - 1 {
+        if should_bypass(&t) || dim != D - 1 {
             return burn::tensor::activation::softmax(t, dim);
         }
+        let _ocr_t = self.ocr_prof_start();
+        let _timer = OpTimer::start(&self.op_ns[4]);
         let _p = self.scope(prof::SOFTMAX);
         let (mut v, d, device) = self.host(t);
         let n = d[D - 1];
+        if v.is_empty() || n == 0 {
+            let out = self.dev(v, d, &device);
+            self.record_ocr_prof(7, _ocr_t);
+            return out;
+        }
         let rows = |c: &mut [f32]| {
             for r in c.chunks_exact_mut(n) {
                 let m = r.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -1428,10 +2278,13 @@ impl Ctx {
             }
         };
         self.par_rows(&mut v, n, rows);
-        self.dev(v, d, &device)
+        let out = self.dev(v, d, &device);
+        self.record_ocr_prof(7, _ocr_t);
+        out
     }
 
     /// Fused SwooshL/SwooshR: `w = log(one + exp(x - a))` (or `x - a` where `+inf`), `y = w - x * b - d`.
+    #[cfg(feature = "burn")]
     pub fn swoosh<const D: usize>(
         &self,
         x: Tensor<D>,
@@ -1440,6 +2293,13 @@ impl Ctx {
         one: Tensor<1>,
         d: Tensor<1>,
     ) -> Tensor<D> {
+        if should_bypass(&x) {
+            let u = |t: Tensor<1>| t.reshape([1usize; D]);
+            let sub = x.clone().sub(u(a));
+            let l = sub.clone().exp().add(u(one)).log();
+            let w = l.clone().mask_where(l.equal_elem(f32::INFINITY), sub);
+            return w.sub(x.mul(u(b))).sub(u(d));
+        }
         let _timer = OpTimer::start(&self.op_ns[3]);
         let _p = self.scope(prof::SWOOSH);
         let (a, b, one, d) = (scalar1(a), scalar1(b), scalar1(one), scalar1(d));
@@ -1450,6 +2310,7 @@ impl Ctx {
     }
 
     /// Fused BiasNorm: `y = x * (mean_last((x - bias)^2))^e2 * scale` (`e1 == 2`, `e2 == -0.5`).
+    #[cfg(feature = "burn")]
     pub fn bias_norm<const D: usize>(
         &self,
         x: Tensor<D>,
@@ -1458,6 +2319,15 @@ impl Ctx {
         e2: Tensor<1>,
         scale: Tensor<1>,
     ) -> Tensor<D> {
+        if should_bypass(&x) {
+            let last = D - 1;
+            let [n] = bias.dims();
+            let mut b_shape = [1usize; D];
+            b_shape[last] = n;
+            let diff = x.clone().sub(bias.reshape(b_shape));
+            let mean = diff.powf_scalar(scalar1(e1)).mean_dim(last);
+            return x.mul(mean.powf_scalar(scalar1(e2))).mul(scale.reshape([1usize; D]));
+        }
         let _timer = OpTimer::start(&self.op_ns[5]);
         let _p = self.scope(prof::BIAS_NORM);
         let (bias, e1, e2, scale) = (vec1(bias), scalar1(e1), scalar1(e2), vec1(scale));
@@ -1482,7 +2352,14 @@ impl Ctx {
     }
 
     /// Fused Bypass: `y = base + (x - base) * c` (`c` per channel along last axis, or scalar).
+    #[cfg(feature = "burn")]
     pub fn bypass<const D: usize>(&self, base: Tensor<D>, x: Tensor<D>, c: Tensor<1>) -> Tensor<D> {
+        if should_bypass(&base) || should_bypass(&x) {
+            let [cn] = c.dims();
+            let mut c_shape = [1usize; D];
+            c_shape[D - 1] = cn;
+            return base.clone().add(x.sub(base).mul(c.reshape(c_shape)));
+        }
         let _timer = OpTimer::start(&self.op_ns[5]);
         let _p = self.scope(prof::BYPASS);
         let c = vec1(c);
@@ -1509,7 +2386,15 @@ impl Ctx {
     }
 
     /// Fused GLU: splits the last axis into halves `a | g` and computes `y = a * sigmoid(g)`.
+    #[cfg(feature = "burn")]
     pub fn glu<const D: usize>(&self, x: Tensor<D>, half: usize) -> Tensor<D> {
+        if should_bypass(&x) {
+            let dims = x.dims();
+            assert_eq!(dims[D - 1], 2 * half, "glu: last axis must be 2 x half");
+            let a = x.clone().narrow(D - 1, 0, half);
+            let g = x.narrow(D - 1, half, half);
+            return a.mul(burn::tensor::activation::sigmoid(g));
+        }
         let _timer = OpTimer::start(&self.op_ns[2]);
         let (v, mut dims, device) = self.host(x);
         let n = dims[D - 1];
@@ -1538,12 +2423,15 @@ impl Ctx {
         self.dev(out, dims, &device)
     }
 
-    /// Fused exact-erf GELU: `y = x * (erf(x / c) + one) * half`. `BURN_FAST_UNFUSE=gelu` uses Burn's unfused ops.
+    /// Fused exact-erf GELU: `y = x * (erf(x / c) + one) * half`. `BURN_FAST_UNFUSE=gelu` or [`with_bypass`]
+    /// runs Burn's unfused ops (works for arbitrary rank `D`).
+    #[cfg(feature = "burn")]
     pub fn gelu<const D: usize>(&self, x: Tensor<D>, c: Tensor<1>, one: Tensor<1>, half: Tensor<1>) -> Tensor<D> {
-        if unfused("gelu") {
-            let u = |c: Tensor<1>| c.unsqueeze_dims::<D>(&[0isize, 1isize]);
+        if should_bypass(&x) || unfused("gelu") {
+            let u = |c: Tensor<1>| c.reshape([1usize; D]);
             return x.clone().mul(x.div(u(c)).erf().add(u(one))).mul(u(half));
         }
+        let _ocr_t = self.ocr_prof_start();
         let _timer = OpTimer::start(&self.op_ns[1]);
         let (c, one, half) = (scalar1(c), scalar1(one), scalar1(half));
         let inv_c = 1.0 / c;
@@ -1561,13 +2449,54 @@ impl Ctx {
                 }
             }
         });
-        self.dev(v, dims, &device)
+        let out = self.dev(v, dims, &device);
+        self.record_ocr_prof(4, _ocr_t);
+        out
+    }
+
+    /// Fused unscaled exact-erf GELU: `y = x * (erf(x / c) + one)` where `c ≈ sqrt(2)` and `one ≈ 1.0`
+    /// (used when the `* 0.5` factor lives in a downstream submodule).
+    #[cfg(feature = "burn")]
+    pub fn gelu_unscaled<const D: usize>(&self, x: Tensor<D>, c: Tensor<1>, one: Tensor<1>) -> Tensor<D> {
+        if should_bypass(&x) || unfused("gelu") {
+            let u = |t: Tensor<1>| t.reshape([1usize; D]);
+            return x.clone().mul(x.div(u(c)).erf().add(u(one)));
+        }
+        let _ocr_t = self.ocr_prof_start();
+        let _timer = OpTimer::start(&self.op_ns[1]);
+        let (c_val, one_val) = (scalar1(c), scalar1(one));
+        assert!(
+            c_val.is_finite()
+                && c_val > 0.0
+                && (c_val - std::f32::consts::SQRT_2).abs() < 1e-3
+                && (one_val - 1.0).abs() < 1e-4,
+            "gelu_unscaled: expected c ≈ sqrt(2) and one ≈ 1.0, got c={c_val}, one={one_val}"
+        );
+        let inv_c = 1.0 / c_val;
+        let (mut v, dims, device) = self.host(x);
+        self.map_inplace(&mut v, |s: &mut [f32]| {
+            const B: usize = 256;
+            let (mut e, mut tb) = ([0f32; B], [0f32; B]);
+            for blk in s.chunks_mut(B) {
+                let k = blk.len();
+                e[..k].copy_from_slice(blk);
+                erf_block(&mut e[..k], &mut tb[..k], inv_c);
+                for (xv, ec) in blk.iter_mut().zip(&e[..k]) {
+                    let erf = if *xv >= 0.0 { 1.0 - *ec } else { *ec - 1.0 };
+                    *xv *= erf + one_val;
+                }
+            }
+        });
+        let out = self.dev(v, dims, &device);
+        self.record_ocr_prof(4, _ocr_t);
+        out
     }
 
     /// Fused layer-scale residual: `res (B, C, T) + transpose(scale * y (B, T, C))` without materializing transpose.
-    /// `BURN_FAST_UNFUSE=scale` uses Burn's unfused ops.
+    /// `BURN_FAST_UNFUSE=scale` or [`with_bypass`] uses Burn's unfused ops.
+    #[cfg(feature = "burn")]
     pub fn scale_add_t(&self, res: Tensor<3>, y: Tensor<3>, scale: Tensor<1>) -> Tensor<3> {
-        if unfused("scale") {
+        if should_bypass(&res) || should_bypass(&y) || unfused("scale") {
             return res.add(scale.unsqueeze_dims::<3>(&[0isize, 1isize]).mul(y).permute([0, 2, 1]));
         }
         let _timer = OpTimer::start(&self.op_ns[2]);
@@ -1592,9 +2521,10 @@ impl Ctx {
         self.dev(r, dims, &device)
     }
 
-    /// Fused LayerNorm over the last axis. `BURN_FAST_UNFUSE=ln` runs Burn's module.
+    /// Fused LayerNorm over the last axis. `BURN_FAST_UNFUSE=ln` or [`with_bypass`] runs Burn's module.
+    #[cfg(feature = "burn")]
     pub fn layer_norm<const D: usize>(&self, ln: &burn::nn::LayerNorm, eps: f32, x: Tensor<D>) -> Tensor<D> {
-        if unfused("ln") {
+        if should_bypass(&x) || unfused("ln") {
             return ln.forward(x);
         }
         let _timer = OpTimer::start(&self.op_ns[0]);
@@ -1603,6 +2533,9 @@ impl Ctx {
         let (mut v, dims, device) = self.host(x);
         let n = dims[D - 1];
         assert_eq!(g.len(), n, "layer_norm: gamma length");
+        if v.is_empty() || n == 0 {
+            return self.dev(v, dims, &device);
+        }
         let rows = |c: &mut [f32]| {
             for r in c.chunks_exact_mut(n) {
                 let mean = r.iter().sum::<f32>() / n as f32;
@@ -1616,6 +2549,159 @@ impl Ctx {
         };
         self.par_rows(&mut v, n, rows);
         self.dev(v, dims, &device)
+    }
+
+    /// Fused LayerNorm over the last axis from raw ONNX-exported `Param<Tensor<1>>` `(eps, gamma, beta)`
+    /// (cached by `(eps.id, gamma.id, beta.id)`). Runs in 1 in-place pass on `HostBuf`.
+    #[cfg(feature = "burn")]
+    pub fn layer_norm_raw<const D: usize>(
+        &self,
+        x: Tensor<D>,
+        eps: &burn::module::Param<Tensor<1>>,
+        gamma: &burn::module::Param<Tensor<1>>,
+        beta: &burn::module::Param<Tensor<1>>,
+    ) -> Tensor<D> {
+        if should_bypass(&x) || unfused("ln") {
+            let last = D - 1;
+            let mean = x.clone().mean_dim(last);
+            let diff = x.sub(mean);
+            let var = diff.clone().powf_scalar(2.0).mean_dim(last);
+            let eps_t = eps.val().reshape([1usize; D]);
+            let norm = diff.div(var.add(eps_t).sqrt());
+            let g_t = gamma.val();
+            let [n] = g_t.dims();
+            let mut g_shape = [1usize; D];
+            g_shape[last] = n;
+            return norm.mul(g_t.reshape(g_shape)).add(beta.val().reshape(g_shape));
+        }
+        let _ocr_t = self.ocr_prof_start();
+        let _timer = OpTimer::start(&self.op_ns[0]);
+        let key = (eps.id.val(), gamma.id.val(), beta.id.val());
+        let cached = self.ln_cache().read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        let lw = match cached {
+            Some(lw) => lw,
+            None => {
+                let eps_v = scalar1(eps.val());
+                let g = vec1(gamma.val());
+                let b = vec1(beta.val());
+                assert_eq!(g.len(), b.len(), "layer_norm_raw: gamma/beta length mismatch");
+                let lw = Arc::new(LnRawW { eps: eps_v, gamma: g, beta: b });
+                self.ln_cache().write().unwrap_or_else(|e| e.into_inner()).insert(key, lw.clone());
+                lw
+            }
+        };
+        let (mut v, dims, device) = self.host(x);
+        let n = dims[D - 1];
+        assert_eq!(lw.gamma.len(), n, "layer_norm_raw: gamma length mismatch");
+        if v.is_empty() || n == 0 {
+            let out = self.dev(v, dims, &device);
+            self.record_ocr_prof(7, _ocr_t);
+            return out;
+        }
+        let eps_v = lw.eps;
+        let g = &lw.gamma;
+        let bta = &lw.beta;
+        let rows = |c: &mut [f32]| {
+            for r in c.chunks_exact_mut(n) {
+                let mean = r.iter().sum::<f32>() / n as f32;
+                let var = r.iter().map(|xv| (*xv - mean) * (*xv - mean)).sum::<f32>() / n as f32;
+                let inv = 1.0 / (var + eps_v).sqrt();
+                for ((xv, &gv), &bv) in r.iter_mut().zip(g).zip(bta) {
+                    *xv = fmadd((*xv - mean) * inv, gv, bv);
+                }
+            }
+        };
+        self.par_rows(&mut v, n, rows);
+        let out = self.dev(v, dims, &device);
+        self.record_ocr_prof(7, _ocr_t);
+        out
+    }
+
+    /// Fast CPU scaled dot-product attention `softmax((Q @ K^T) * scale) @ V` for
+    /// `q: [B, H, Tq, D]`, `k: [B, H, Tk, D]`, `v: [B, H, Tk, Dv]` -> `[B, H, Tq, Dv]`.
+    /// Parallelizes across all `(b, h)` heads using [`Ctx::sgemm_nt`], [`exp_shift_sum`], and [`Ctx::sgemm_nn`].
+    #[cfg(feature = "burn")]
+    pub fn attention_f32(&self, q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32) -> Tensor<4> {
+        if should_bypass(&q) || should_bypass(&k) || should_bypass(&v) {
+            let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar(scale);
+            let weights = burn::tensor::activation::softmax(scores, 3);
+            return weights.matmul(v);
+        }
+        let _ocr_t = self.ocr_prof_start();
+        let _t = Timer::start(&self.matmul_ns);
+        let _p = self.scope(prof::BMM);
+        let [b, h, tq, d] = q.dims();
+        let [kb, kh, tk, kd] = k.dims();
+        let [vb, vh, vtk, dv] = v.dims();
+        assert!(
+            b == kb && b == vb && h == kh && h == vh && d == kd && tk == vtk,
+            "attention_f32: shape mismatch q={:?}, k={:?}, v={:?}",
+            [b, h, tq, d],
+            [kb, kh, tk, kd],
+            [vb, vh, vtk, dv]
+        );
+        let device = q.device();
+        let bh = b.checked_mul(h).expect("attention_f32: B*H overflow");
+        let out_len = bh.checked_mul(tq).and_then(|x| x.checked_mul(dv)).expect("attention_f32: output overflow");
+        if out_len == 0 || tk == 0 {
+            let res = Tensor::zeros([b, h, tq, dv], &device);
+            self.record_ocr_prof(8, _ocr_t);
+            return res;
+        }
+        let (qv, _, _) = self.host(q);
+        let (kv, _, _) = self.host(k);
+        let (vv, _, _) = self.host(v);
+        let mut out = vec![0.0f32; out_len];
+        let q_stride = tq * d;
+        let k_stride = tk * d;
+        let v_stride = tk * dv;
+        let o_stride = tq * dv;
+        let threads = self.threads();
+        let par_heads = threads > 1 && bh > 1 && !self.accel();
+        let inner_par = if par_heads {
+            false
+        } else {
+            self.accel() || (threads > 1 && tq.saturating_mul(tk).saturating_mul(d) >= 64 * 1024)
+        };
+        let scores_need = tq.checked_mul(tk).expect("attention_f32: Tq*Tk overflow");
+
+        let run_head = |hi: usize, o_head: &mut [f32]| {
+            let q_head = &qv[hi * q_stride..(hi + 1) * q_stride];
+            let k_head = &kv[hi * k_stride..(hi + 1) * k_stride];
+            let v_head = &vv[hi * v_stride..(hi + 1) * v_stride];
+            let mut sc_guard = VecScratchGuard::take(&ATTN_SCRATCH);
+            let sc = &mut sc_guard.buf;
+            if sc.len() < scores_need {
+                sc.resize(scores_need, 0.0);
+            }
+            let scores = &mut sc[..scores_need];
+            self.sgemm_nt(tq, tk, d, q_head, k_head, scores, tk, inner_par);
+            for row in scores.chunks_exact_mut(tk) {
+                let mut m = f32::NEG_INFINITY;
+                for val in row.iter_mut() {
+                    *val *= scale;
+                    m = m.max(*val);
+                }
+                let sum = exp_shift_sum(row, m);
+                let inv = 1.0 / sum;
+                for val in row.iter_mut() {
+                    *val *= inv;
+                }
+            }
+            self.sgemm_nn(tq, dv, tk, scores, v_head, o_head, inner_par);
+        };
+
+        if par_heads {
+            use rayon::prelude::*;
+            out.par_chunks_mut(o_stride).enumerate().for_each(|(hi, oh)| run_head(hi, oh));
+        } else {
+            for (hi, oh) in out.chunks_mut(o_stride).enumerate() {
+                run_head(hi, oh);
+            }
+        }
+        let res = self.dev_vec(out, [b, h, tq, dv], &device);
+        self.record_ocr_prof(8, _ocr_t);
+        res
     }
 }
 
@@ -1657,17 +2743,19 @@ fn parse_w8(v: &str) -> Option<u8> {
     }
 }
 
+#[cfg(feature = "burn")]
 fn host_copy() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
     *C.get_or_init(|| std::env::var("BURN_FAST_HOST_COPY").is_ok_and(|v| v.trim() == "1"))
 }
 
-#[cfg(feature = "flex")]
+#[cfg(all(feature = "burn", feature = "flex"))]
 fn binop_serial() -> bool {
     static S: OnceLock<bool> = OnceLock::new();
     *S.get_or_init(|| std::env::var("BURN_FAST_BINOP").is_ok_and(|v| v.trim() == "serial"))
 }
 
+#[cfg(feature = "burn")]
 fn map_chunks() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
@@ -1675,21 +2763,23 @@ fn map_chunks() -> usize {
     })
 }
 
+#[cfg(feature = "burn")]
 fn swoosh_exact() -> bool {
     static E: OnceLock<bool> = OnceLock::new();
     *E.get_or_init(|| std::env::var("BURN_FAST_SWOOSH").is_ok_and(|v| v.trim() == "exact"))
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "burn", not(target_family = "wasm")))]
 fn unfused(op: &str) -> bool {
     static V: OnceLock<String> = OnceLock::new();
     V.get_or_init(|| std::env::var("BURN_FAST_UNFUSE").unwrap_or_default()).split(',').any(|x| x == op)
 }
-#[cfg(target_family = "wasm")]
+#[cfg(all(feature = "burn", target_family = "wasm"))]
 fn unfused(_op: &str) -> bool {
     false
 }
 
+#[cfg(feature = "burn")]
 struct Timer<'a> {
     #[cfg(not(target_family = "wasm"))]
     c: &'a AtomicU64,
@@ -1699,6 +2789,7 @@ struct Timer<'a> {
     _c: std::marker::PhantomData<&'a AtomicU64>,
 }
 
+#[cfg(feature = "burn")]
 impl<'a> Timer<'a> {
     #[inline]
     #[allow(unused_variables)]
@@ -1715,22 +2806,25 @@ impl<'a> Timer<'a> {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "burn", not(target_family = "wasm")))]
 impl Drop for Timer<'_> {
     fn drop(&mut self) {
         self.c.fetch_add(self.elapsed_ns(), Ordering::Relaxed);
     }
 }
 
+#[cfg(feature = "burn")]
 type OpTimer<'a> = Timer<'a>;
 
 /// A tensor's f32 values on the host, reusing a uniquely owned contiguous Flex buffer in place when aligned.
 /// `BURN_FAST_HOST_COPY=1` restores the copying path.
+#[cfg(feature = "burn")]
 pub(crate) enum HostBuf {
     Bytes(burn::tensor::Bytes),
     Vec(Vec<f32>),
 }
 
+#[cfg(feature = "burn")]
 impl std::ops::Deref for HostBuf {
     type Target = [f32];
     fn deref(&self) -> &[f32] {
@@ -1747,6 +2841,7 @@ impl std::ops::Deref for HostBuf {
     }
 }
 
+#[cfg(feature = "burn")]
 impl std::ops::DerefMut for HostBuf {
     fn deref_mut(&mut self) -> &mut [f32] {
         match self {
@@ -1764,6 +2859,7 @@ impl std::ops::DerefMut for HostBuf {
     }
 }
 
+#[cfg(feature = "burn")]
 impl From<Vec<f32>> for HostBuf {
     fn from(v: Vec<f32>) -> Self {
         HostBuf::Vec(v)
@@ -1771,6 +2867,7 @@ impl From<Vec<f32>> for HostBuf {
 }
 
 /// A cached Linear weight: f32 (plain or NEON-packed) or packed int4 / int8.
+#[cfg(feature = "burn")]
 pub struct LinW {
     w: Option<Vec<f32>>,
     b: Option<Vec<f32>>,
@@ -1783,8 +2880,10 @@ pub struct LinW {
     st: RwLock<Option<(u8, Arc<qgemm::Static>)>>,
     amax: Mutex<Vec<f32>>,
 }
+#[cfg(feature = "burn")]
 type W = Arc<LinW>;
 
+#[cfg(feature = "burn")]
 impl LinW {
     fn new(
         w: Option<Vec<f32>>,
@@ -1838,8 +2937,58 @@ impl LinW {
     }
 }
 
+#[cfg(feature = "burn")]
+struct BnW {
+    scale: Vec<f32>,
+    shift: Vec<f32>,
+}
+
+#[cfg(feature = "burn")]
+struct LnRawW {
+    eps: f32,
+    gamma: Vec<f32>,
+    beta: Vec<f32>,
+}
+
+#[cfg(feature = "burn")]
 thread_local! {
     static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ATTN_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Work-stealing-safe RAII TLS `Vec<f32>` guard: moves the buffer out of TLS before Rayon/GEMM
+/// calls (zero `BorrowMutError` on re-entrant work-stealing) and restores the larger-capacity buffer
+/// back to TLS on drop/unwind.
+#[cfg(feature = "burn")]
+struct VecScratchGuard {
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<f32>>>,
+    buf: Vec<f32>,
+}
+
+#[cfg(feature = "burn")]
+impl VecScratchGuard {
+    fn take(slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<f32>>>) -> Self {
+        let buf = slot
+            .try_with(|cell| cell.try_borrow_mut().ok().map(|mut b| std::mem::take(&mut *b)))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Self { slot, buf }
+    }
+}
+
+#[cfg(feature = "burn")]
+impl Drop for VecScratchGuard {
+    fn drop(&mut self) {
+        let mine = std::mem::take(&mut self.buf);
+        let _ = self.slot.try_with(|cell| {
+            if let Ok(mut b) = cell.try_borrow_mut()
+                && mine.capacity() > b.capacity()
+            {
+                *b = mine;
+            }
+        });
+    }
 }
 
 #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
@@ -1968,16 +3117,86 @@ mod apple {
     pub fn sgemm(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
         sgemm_ex(m, n, k, 1.0, a, b, false, 0.0, c);
     }
+
+    /// `C(m x n, row stride ldc) = A(m x k) * B(n x k)^T`, row-major.
+    /// Dispatches `m == 1` to `cblas_sgemv` and `m > 1` to `cblas_sgemm`.
+    pub fn sgemm_nt(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32], ldc: usize) {
+        if m == 0 || n == 0 {
+            return;
+        }
+        assert!(
+            m <= c_int::MAX as usize
+                && n <= c_int::MAX as usize
+                && k <= c_int::MAX as usize
+                && ldc <= c_int::MAX as usize,
+            "accelerate sgemm_nt: dim exceeds c_int::MAX"
+        );
+        assert!(ldc >= n, "accelerate sgemm_nt: ldc < n");
+        assert!(m.checked_mul(k).is_some_and(|mk| a.len() >= mk), "accelerate sgemm_nt: a length");
+        assert!(n.checked_mul(k).is_some_and(|nk| b.len() >= nk), "accelerate sgemm_nt: b length");
+        assert!(
+            (m - 1).checked_mul(ldc).and_then(|v| v.checked_add(n)).is_some_and(|need| c.len() >= need),
+            "accelerate sgemm_nt: c length"
+        );
+        if k == 0 {
+            for r in 0..m {
+                c[r * ldc..r * ldc + n].fill(0.0);
+            }
+            return;
+        }
+        if m == 1 {
+            // SAFETY: Bounds `a.len() >= k`, `b.len() >= n*k`, `c.len() >= n` and `<= c_int::MAX` verified above;
+            // `b` is row-major `n x k` with leading dim `k`, `incx == incy == 1`.
+            unsafe {
+                cblas_sgemv(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    n as c_int,
+                    k as c_int,
+                    1.0,
+                    b.as_ptr(),
+                    k as c_int,
+                    a.as_ptr(),
+                    1,
+                    0.0,
+                    c.as_mut_ptr(),
+                    1,
+                );
+            }
+            return;
+        }
+        // SAFETY: Bounds `a.len() >= m*k`, `b.len() >= n*k`, `c.len() >= (m - 1)*ldc + n` and `<= c_int::MAX` verified above.
+        unsafe {
+            cblas_sgemm(
+                CBLAS_ROW_MAJOR,
+                CBLAS_NO_TRANS,
+                CBLAS_TRANS,
+                m as c_int,
+                n as c_int,
+                k as c_int,
+                1.0,
+                a.as_ptr(),
+                k as c_int,
+                b.as_ptr(),
+                k as c_int,
+                0.0,
+                c.as_mut_ptr(),
+                ldc as c_int,
+            );
+        }
+    }
 }
 
 // ---------------- vector kernels (aarch64 NEON; `simd.rs` on x86_64 / wasm32; scalar tails) ----------------
 
+#[cfg(feature = "burn")]
 fn scalar1(c: Tensor<1>) -> f32 {
     let v = c.into_data().convert::<f32>().try_into_vec::<f32>().expect("f32 constant");
     assert_eq!(v.len(), 1, "scalar1: scalar constant expected");
     v[0]
 }
 
+#[cfg(feature = "burn")]
 fn vec1(c: Tensor<1>) -> Vec<f32> {
     c.into_data().convert::<f32>().try_into_vec::<f32>().expect("f32 constant")
 }
@@ -2316,6 +3535,7 @@ pub fn swoosh_slice(v: &mut [f32], a: f32, b: f32, one: f32, d: f32, softplus: b
     }
 }
 
+#[cfg(feature = "burn")]
 fn erf_block(v: &mut [f32], scratch: &mut [f32], inv_c: f32) {
     for (x, t) in v.iter_mut().zip(scratch.iter_mut()) {
         let z = (*x * inv_c).abs();
@@ -2343,8 +3563,12 @@ pub fn fmadd(a: f32, b: f32, c: f32) -> f32 {
     if cfg!(any(target_arch = "aarch64", target_feature = "fma")) { a.mul_add(b, c) } else { a * b + c }
 }
 
-/// Generates free functions (`linear`, `softmax`, `swoosh`, `init`, `take_linears`, `sgemm`, `sgemm_t`,
-/// `sgemm_acc`, ...) and the `FastExt` trait in the calling module, all bound to the given [`Ctx`] static.
+/// Generates free functions (`linear`, `conv2d`, `conv2d_bias`, `batch_norm`, `relu`, `hard_sigmoid`,
+/// `hard_swish`, `silu`, `softmax`, `swoosh`, `gelu`, `gelu_unscaled`, `layer_norm`, `layer_norm_raw`,
+/// `attention_f32`, `init`, `take_linears`, `take_linears_tracked`, `take_conv2ds`, `evict_params`,
+/// `sgemm`, `sgemm_nn`, `sgemm_nt`, `sgemm_t`, `sgemm_acc`, ...) and the `FastExt` trait in the calling
+/// module, all bound to the given [`Ctx`] static.
+#[cfg(feature = "burn")]
 #[macro_export]
 macro_rules! bind_fast {
     ($ctx:path) => {
@@ -2452,11 +3676,82 @@ macro_rules! bind_fast {
         ) -> $crate::burn::tensor::Tensor<D> {
             $ctx.layer_norm(ln, eps, x)
         }
+        pub fn layer_norm_raw<const D: usize>(
+            x: $crate::burn::tensor::Tensor<D>,
+            eps: &$crate::burn::module::Param<$crate::burn::tensor::Tensor<1>>,
+            gamma: &$crate::burn::module::Param<$crate::burn::tensor::Tensor<1>>,
+            beta: &$crate::burn::module::Param<$crate::burn::tensor::Tensor<1>>,
+        ) -> $crate::burn::tensor::Tensor<D> {
+            $ctx.layer_norm_raw(x, eps, gamma, beta)
+        }
+        pub fn conv2d(
+            c: &$crate::burn::nn::conv::Conv2d,
+            x: $crate::burn::tensor::Tensor<4>,
+        ) -> $crate::burn::tensor::Tensor<4> {
+            $ctx.conv2d(c, x)
+        }
+        pub fn conv2d_bias(
+            c: &$crate::burn::nn::conv::Conv2d,
+            bias: &$crate::burn::module::Param<$crate::burn::tensor::Tensor<4>>,
+            x: $crate::burn::tensor::Tensor<4>,
+        ) -> $crate::burn::tensor::Tensor<4> {
+            $ctx.conv2d_bias(c, bias, x)
+        }
+        pub fn batch_norm<const D: usize>(
+            bn: &$crate::burn::nn::BatchNorm,
+            x: $crate::burn::tensor::Tensor<D>,
+        ) -> $crate::burn::tensor::Tensor<D> {
+            $ctx.batch_norm(bn, x)
+        }
+        pub fn relu<const D: usize>(x: $crate::burn::tensor::Tensor<D>) -> $crate::burn::tensor::Tensor<D> {
+            $ctx.relu(x)
+        }
+        pub fn hard_sigmoid<const D: usize>(
+            x: $crate::burn::tensor::Tensor<D>,
+            alpha: f64,
+            beta: f64,
+        ) -> $crate::burn::tensor::Tensor<D> {
+            $ctx.hard_sigmoid(x, alpha, beta)
+        }
+        pub fn hard_swish<const D: usize>(
+            x: $crate::burn::tensor::Tensor<D>,
+            alpha: f64,
+            beta: f64,
+        ) -> $crate::burn::tensor::Tensor<D> {
+            $ctx.hard_swish(x, alpha, beta)
+        }
+        pub fn silu<const D: usize>(x: $crate::burn::tensor::Tensor<D>) -> $crate::burn::tensor::Tensor<D> {
+            $ctx.silu(x)
+        }
+        pub fn gelu_unscaled<const D: usize>(
+            x: $crate::burn::tensor::Tensor<D>,
+            c: $crate::burn::tensor::Tensor<1>,
+            one: $crate::burn::tensor::Tensor<1>,
+        ) -> $crate::burn::tensor::Tensor<D> {
+            $ctx.gelu_unscaled(x, c, one)
+        }
+        pub fn attention_f32(
+            q: $crate::burn::tensor::Tensor<4>,
+            k: $crate::burn::tensor::Tensor<4>,
+            v: $crate::burn::tensor::Tensor<4>,
+            scale: f32,
+        ) -> $crate::burn::tensor::Tensor<4> {
+            $ctx.attention_f32(q, k, v, scale)
+        }
         pub fn contig<const D: usize>(t: $crate::burn::tensor::Tensor<D>) -> $crate::burn::tensor::Tensor<D> {
             $ctx.contig(t)
         }
         pub fn take_linears<M: $crate::burn::module::Module>(m: M) -> M {
             $ctx.take_linears(m)
+        }
+        pub fn take_linears_tracked<M: $crate::burn::module::Module>(m: M) -> (M, Vec<u64>) {
+            $ctx.take_linears_tracked(m)
+        }
+        pub fn take_conv2ds<M: $crate::burn::module::Module>(m: M) -> (M, Vec<u64>) {
+            $ctx.take_conv2ds(m)
+        }
+        pub fn evict_params(ids: &[u64]) {
+            $ctx.evict_params(ids);
         }
         pub fn init() {
             $ctx.init()
@@ -2467,8 +3762,20 @@ macro_rules! bind_fast {
         pub fn accel() -> bool {
             $ctx.accel()
         }
+        pub fn reset_ocr_prof() {
+            $ctx.reset_ocr_prof();
+        }
+        pub fn ocr_prof_summary() -> String {
+            $ctx.ocr_prof_summary()
+        }
         pub fn sgemm(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
             $ctx.sgemm(m, n, k, a, b, c)
+        }
+        pub fn sgemm_nn(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32], par: bool) {
+            $ctx.sgemm_nn(m, n, k, a, b, c, par)
+        }
+        pub fn sgemm_nt(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32], ldc: usize, par: bool) {
+            $ctx.sgemm_nt(m, n, k, a, b, c, ldc, par)
         }
         pub fn sgemm_t(m: usize, n: usize, k: usize, a: &[f32], bt: &[f32], c: &mut [f32]) {
             $ctx.sgemm_t(m, n, k, a, bt, c)
@@ -2476,15 +3783,33 @@ macro_rules! bind_fast {
         pub fn sgemm_acc(m: usize, n: usize, k: usize, alpha: f32, a: &[f32], b: &[f32], beta: f32, c: &mut [f32]) {
             $ctx.sgemm_acc(m, n, k, alpha, a, b, beta, c)
         }
-        pub use $crate::fast::{exp_f, exp_shift_sum, exp_slice, fmadd, log_slice, sigmoid_slice, tanh_slice};
+        pub use $crate::fast::{
+            exp_f, exp_shift_sum, exp_slice, fmadd, is_bypassed, log_slice, sigmoid_slice, tanh_slice, with_bypass,
+        };
     };
+}
+
+/// Returns a default Burn execution [`Device`] for unit tests, or `None` when the crate is
+/// compiled with `--no-default-features --features burn` and no Burn execution backend is enabled.
+#[cfg(all(test, feature = "burn"))]
+pub(crate) fn test_device() -> Option<Device> {
+    #[cfg(feature = "flex")]
+    {
+        Some(Device::default())
+    }
+    #[cfg(not(feature = "flex"))]
+    {
+        std::panic::catch_unwind(Device::default).ok()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "burn")]
     use burn::tensor::Distribution;
 
+    #[cfg(feature = "burn")]
     fn f32s<const D: usize>(t: Tensor<D>) -> Vec<f32> {
         t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap()
     }
@@ -2524,6 +3849,15 @@ mod tests {
         assert!(mob.swoosh_softplus);
         assert!(mob.bmm_row_split);
         assert!(mob.fine_chunks);
+
+        let ocr = Defaults::ocr(false);
+        assert!(!ocr.accelerate);
+        assert_eq!(ocr.gemm, if cfg!(target_os = "android") { "neon" } else { "crate" });
+        assert_eq!(ocr.attn, "f32");
+        assert_eq!(ocr.w8, 0);
+        assert!(!ocr.swoosh_softplus);
+        assert!(!ocr.bmm_row_split);
+        assert!(ocr.fine_chunks);
     }
 
     #[test]
@@ -2629,7 +3963,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+    #[cfg(all(feature = "burn", feature = "accelerate", target_vendor = "apple"))]
     #[test]
     fn accelerate_linear_and_matmul_match_gemm_crate() {
         use burn::nn::LinearConfig;
@@ -2640,7 +3974,9 @@ mod tests {
         }
         assert_eq!(acc.gemm_kind(), "accelerate");
         assert_ne!(plain.gemm_kind(), "accelerate");
-        let dev = Device::default();
+        let Some(dev) = test_device() else {
+            return;
+        };
         let l: burn::nn::Linear = LinearConfig::new(256, 384).init(&dev);
         // m == 1 (exercises cblas_sgemv through Linear)
         let x1 = Tensor::<2>::random([1, 256], Distribution::Normal(0.0, 1.0), &dev);
@@ -2680,6 +4016,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "burn")]
     #[test]
     fn contexts_are_independent() {
         use burn::nn::LinearConfig;
@@ -2691,7 +4028,9 @@ mod tests {
             assert_eq!(a.gemm_kind(), "neon8x12");
         }
         assert!(b.gemm_kind().starts_with("gemm-crate"), "unexpected kind {}", b.gemm_kind());
-        let dev = Device::default();
+        let Some(dev) = test_device() else {
+            return;
+        };
         let la: burn::nn::Linear = LinearConfig::new(16, 8).init(&dev);
         let lb: burn::nn::Linear = LinearConfig::new(16, 8).init(&dev);
         let la = a.take_linears(la);
@@ -2731,9 +4070,12 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "burn")]
     #[test]
     fn bmm_row_split_is_bitwise_equal() {
-        let dev = Device::default();
+        let Some(dev) = test_device() else {
+            return;
+        };
         let a = Tensor::<4>::random([1, 3, 130, 24], Distribution::Normal(0.0, 1.0), &dev);
         let b = Tensor::<4>::random([1, 3, 24, 70], Distribution::Normal(0.0, 1.0), &dev);
         for kind in ["crate", "neon"] {
@@ -2746,5 +4088,866 @@ mod tests {
                 pool.install(|| (f32s(split.fmatmul(a.clone(), b.clone())), f32s(whole.fmatmul(a.clone(), b.clone()))));
             assert!(s.iter().zip(&w).all(|(x, y)| x.to_bits() == y.to_bits()), "{kind}: row split changed bits");
         }
+    }
+
+    #[test]
+    fn sgemm_nt_and_nn_match_f64_reference() {
+        let mut seed = 131u64;
+        let shapes = [(7usize, 19usize, 13usize, 19usize), (7, 19, 13, 25), (1, 19, 13, 25), (65, 37, 49, 45)];
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        for &(m, n, k, ldc) in &shapes {
+            let a: Vec<f32> = (0..m * k).map(|_| lcg(&mut seed)).collect();
+            let b: Vec<f32> = (0..n * k).map(|_| lcg(&mut seed)).collect();
+            let mut want = vec![0f64; m * n];
+            let mut abs = vec![0f64; m * n];
+            for r in 0..m {
+                for j in 0..n {
+                    for kk in 0..k {
+                        let p = a[r * k + kk] as f64 * b[j * k + kk] as f64;
+                        want[r * n + j] += p;
+                        abs[r * n + j] += p.abs();
+                    }
+                }
+            }
+            for kind in ["crate", "neon", "accelerate"] {
+                let ctx = Ctx::new(Defaults { accelerate: kind == "accelerate", ..Defaults::cpu(false) });
+                if kind == "accelerate" {
+                    if !ctx.accel() {
+                        continue;
+                    }
+                } else {
+                    ctx.set_gemm(kind).unwrap();
+                }
+                for par in [false, true] {
+                    // Tight output buffer of exact length (m - 1) * ldc + n with sentinel in padding.
+                    let sentinel = -9876.5f32;
+                    let mut c = vec![sentinel; (m - 1) * ldc + n];
+                    pool.install(|| ctx.sgemm_nt(m, n, k, &a, &b, &mut c, ldc, par));
+                    for r in 0..m {
+                        for j in 0..n {
+                            let got = c[r * ldc + j];
+                            let bound = 2.0 * k as f64 * f32::EPSILON as f64 * abs[r * n + j] + 1e-30;
+                            let e = (got as f64 - want[r * n + j]).abs();
+                            assert!(
+                                e <= bound,
+                                "sgemm_nt {kind} par={par} {m}x{n}x{k} ldc={ldc} ({r},{j}): err {e:e} > bound {bound:e}"
+                            );
+                        }
+                        if r + 1 < m {
+                            for j in n..ldc {
+                                assert_eq!(
+                                    c[r * ldc + j].to_bits(),
+                                    sentinel.to_bits(),
+                                    "sgemm_nt {kind} clobbered stride padding at ({r},{j})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Zero-dim edge cases: k == 0 zeroes active columns only; m == 0 / n == 0 are no-ops.
+        let ctx = Ctx::new(Defaults::cpu(false));
+        let sentinel = 42.25f32;
+        let mut c = vec![sentinel; 3 * 10 + 6];
+        ctx.sgemm_nt(4, 6, 0, &[], &[], &mut c, 10, false);
+        for r in 0..4 {
+            for j in 0..6 {
+                assert_eq!(c[r * 10 + j].to_bits(), 0.0f32.to_bits());
+            }
+            if r < 3 {
+                for j in 6..10 {
+                    assert_eq!(c[r * 10 + j].to_bits(), sentinel.to_bits());
+                }
+            }
+        }
+        ctx.sgemm_nt(0, 6, 4, &[], &[], &mut [], 6, false);
+        ctx.sgemm_nt(4, 0, 4, &[], &[], &mut [], 0, false);
+
+        // sgemm_nn check with par=false and par=true
+        let (m, n, k) = (9usize, 17usize, 11usize);
+        let a: Vec<f32> = (0..m * k).map(|_| lcg(&mut seed)).collect();
+        let b: Vec<f32> = (0..k * n).map(|_| lcg(&mut seed)).collect();
+        let want = reference(&a, &b, m, k, n);
+        for par in [false, true] {
+            let mut c = vec![f32::NAN; m * n];
+            ctx.sgemm_nn(m, n, k, &a, &b, &mut c, par);
+            for i in 0..m * n {
+                assert!((c[i] as f64 - want[i]).abs() < 1e-4, "sgemm_nn par={par} out {i}");
+            }
+        }
+    }
+
+    #[cfg(feature = "burn")]
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
+    }
+
+    #[cfg(feature = "burn")]
+    #[test]
+    fn conv2d_all_paths_match_burn_flex() {
+        use burn::module::{Param, ParamId};
+        use burn::nn::PaddingConfig2d;
+        use burn::nn::conv::Conv2dConfig;
+
+        let Some(dev) = test_device() else {
+            return;
+        };
+        let ctx = Ctx::new(Defaults::ocr(cfg!(all(feature = "accelerate", target_vendor = "apple"))));
+        ctx.init();
+
+        let check_conv = |label: &str,
+                          x_dims: [usize; 4],
+                          channels: [usize; 2],
+                          kernel: [usize; 2],
+                          stride: [usize; 2],
+                          dilation: [usize; 2],
+                          groups: usize,
+                          padding: PaddingConfig2d,
+                          with_bias: bool,
+                          with_bias4: bool| {
+            let conv = Conv2dConfig::new(channels, kernel)
+                .with_stride(stride)
+                .with_dilation(dilation)
+                .with_groups(groups)
+                .with_padding(padding)
+                .with_bias(with_bias)
+                .init(&dev);
+            let x = Tensor::<4>::random(x_dims, Distribution::Normal(0.0, 0.7), &dev);
+            if with_bias4 {
+                let b4 = Param::initialized(
+                    ParamId::new(),
+                    Tensor::<4>::random([1, channels[1], 1, 1], Distribution::Normal(0.0, 0.5), &dev),
+                );
+                let expected = conv.forward(x.clone()).add(b4.val());
+                let got = ctx.conv2d_bias(&conv, &b4, x.clone());
+                assert_eq!(got.dims(), expected.dims(), "{label}: dims mismatch");
+                let expected_v = f32s(expected);
+                let err = max_abs_diff(&f32s(got), &expected_v);
+                assert!(err < 1e-4, "{label}: max_abs_diff={err:e} >= 1e-4");
+                // Bypass must match Burn bit-for-bit.
+                let byp = with_bypass(true, || ctx.conv2d_bias(&conv, &b4, x));
+                assert_eq!(f32s(byp), expected_v, "{label}: bypass mismatch");
+                ctx.evict_params(&[b4.id.val()]);
+            } else {
+                let expected = conv.forward(x.clone());
+                let got = ctx.conv2d(&conv, x.clone());
+                assert_eq!(got.dims(), expected.dims(), "{label}: dims mismatch");
+                let err = max_abs_diff(&f32s(got), &f32s(expected));
+                assert!(err < 1e-4, "{label}: max_abs_diff={err:e} >= 1e-4");
+            }
+            ctx.evict_params(&[conv.weight.id.val()]);
+        };
+
+        // 1. 1x1 Pointwise: spatial == 1 (SE block) and spatial > 1 (B = 1 & B = 6), with/without bias & bias4.
+        check_conv(
+            "1x1_se_bias",
+            [2, 16, 1, 1],
+            [16, 8],
+            [1, 1],
+            [1, 1],
+            [1, 1],
+            1,
+            PaddingConfig2d::Valid,
+            true,
+            false,
+        );
+        check_conv(
+            "1x1_se_bias4",
+            [2, 16, 1, 1],
+            [16, 8],
+            [1, 1],
+            [1, 1],
+            [1, 1],
+            1,
+            PaddingConfig2d::Valid,
+            false,
+            true,
+        );
+        check_conv(
+            "1x1_b1_nobias",
+            [1, 24, 13, 19],
+            [24, 32],
+            [1, 1],
+            [1, 1],
+            [1, 1],
+            1,
+            PaddingConfig2d::Valid,
+            false,
+            false,
+        );
+        check_conv(
+            "1x1_b6_bias4",
+            [6, 16, 11, 17],
+            [16, 20],
+            [1, 1],
+            [1, 1],
+            [1, 1],
+            1,
+            PaddingConfig2d::Valid,
+            false,
+            true,
+        );
+        check_conv(
+            "1x1_b1_both_bias",
+            [1, 12, 7, 9],
+            [12, 16],
+            [1, 1],
+            [1, 1],
+            [1, 1],
+            1,
+            PaddingConfig2d::Valid,
+            true,
+            true,
+        );
+
+        // 2. Depthwise: 3x3 (stride [1,1], [2,2], [2,1]), 5x5, 1x5, 1x7.
+        check_conv(
+            "dw_3x3_s11",
+            [2, 12, 13, 17],
+            [12, 12],
+            [3, 3],
+            [1, 1],
+            [1, 1],
+            12,
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            true,
+            false,
+        );
+        check_conv(
+            "dw_3x3_s22",
+            [2, 12, 15, 19],
+            [12, 12],
+            [3, 3],
+            [2, 2],
+            [1, 1],
+            12,
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            false,
+            true,
+        );
+        check_conv(
+            "dw_3x3_s21",
+            [1, 16, 16, 23],
+            [16, 16],
+            [3, 3],
+            [2, 1],
+            [1, 1],
+            16,
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            true,
+            false,
+        );
+        check_conv(
+            "dw_5x5_s11",
+            [2, 8, 13, 15],
+            [8, 8],
+            [5, 5],
+            [1, 1],
+            [1, 1],
+            8,
+            PaddingConfig2d::Explicit(2, 2, 2, 2),
+            true,
+            false,
+        );
+        check_conv(
+            "dw_1x5_s11",
+            [2, 8, 9, 17],
+            [8, 8],
+            [1, 5],
+            [1, 1],
+            [1, 1],
+            8,
+            PaddingConfig2d::Explicit(0, 2, 0, 2),
+            false,
+            false,
+        );
+        check_conv(
+            "dw_1x7_s11",
+            [2, 8, 9, 21],
+            [8, 8],
+            [1, 7],
+            [1, 1],
+            [1, 1],
+            8,
+            PaddingConfig2d::Explicit(0, 3, 0, 3),
+            true,
+            false,
+        );
+
+        // 3. Small-channel RGB stem (C_in = 3, 3x3 stride [2,2] pad 1).
+        check_conv(
+            "stem_c3_s22",
+            [2, 3, 27, 35],
+            [3, 16],
+            [3, 3],
+            [2, 2],
+            [1, 1],
+            1,
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            true,
+            false,
+        );
+        check_conv(
+            "stem_c3_s11_b4",
+            [1, 3, 19, 23],
+            [3, 12],
+            [3, 3],
+            [1, 1],
+            [1, 1],
+            1,
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            false,
+            true,
+        );
+
+        // 4. General k x k: 3x3 stride 1 & 2, grouped (groups = 2), multi-tile large spatial, and asymmetric 2x2 Same.
+        check_conv(
+            "gen_3x3_s11",
+            [2, 12, 11, 13],
+            [12, 16],
+            [3, 3],
+            [1, 1],
+            [1, 1],
+            1,
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            true,
+            false,
+        );
+        check_conv(
+            "gen_3x3_s22",
+            [2, 12, 15, 19],
+            [12, 16],
+            [3, 3],
+            [2, 2],
+            [1, 1],
+            1,
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            false,
+            true,
+        );
+        check_conv(
+            "gen_grouped2",
+            [2, 12, 11, 13],
+            [12, 16],
+            [3, 3],
+            [1, 1],
+            [1, 1],
+            2,
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            true,
+            false,
+        );
+        // Large spatial forces multi-tile (tile_h < out_h) path cleanly.
+        check_conv(
+            "gen_multitile",
+            [1, 32, 36, 40],
+            [32, 16],
+            [3, 3],
+            [1, 1],
+            [1, 1],
+            1,
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            true,
+            false,
+        );
+        // Asymmetric 2x2 PaddingConfig2d::Same on both odd and even (H, W).
+        check_conv(
+            "gen_2x2_same_odd",
+            [2, 8, 7, 9],
+            [8, 12],
+            [2, 2],
+            [1, 1],
+            [1, 1],
+            1,
+            PaddingConfig2d::Same,
+            true,
+            false,
+        );
+        check_conv(
+            "gen_2x2_same_even",
+            [2, 8, 8, 10],
+            [8, 12],
+            [2, 2],
+            [1, 1],
+            [1, 1],
+            1,
+            PaddingConfig2d::Same,
+            false,
+            true,
+        );
+        check_conv(
+            "gen_2x2_same_s2",
+            [1, 8, 9, 12],
+            [8, 12],
+            [2, 2],
+            [2, 2],
+            [1, 1],
+            1,
+            PaddingConfig2d::Same,
+            true,
+            false,
+        );
+        // Asymmetric Explicit(top=1, left=2, bottom=0, right=3) + dilated Explicit + dilated Same parity.
+        check_conv(
+            "gen_asym_explicit",
+            [2, 6, 7, 9],
+            [6, 10],
+            [3, 3],
+            [1, 1],
+            [1, 1],
+            1,
+            PaddingConfig2d::Explicit(1, 2, 0, 3),
+            true,
+            true,
+        );
+        check_conv(
+            "gen_dil2_explicit",
+            [1, 6, 9, 11],
+            [6, 8],
+            [3, 3],
+            [1, 1],
+            [2, 2],
+            1,
+            PaddingConfig2d::Explicit(2, 2, 2, 2),
+            true,
+            false,
+        );
+        check_conv(
+            "gen_dil2_same_burn_parity",
+            [1, 6, 9, 11],
+            [6, 8],
+            [3, 3],
+            [1, 1],
+            [2, 2],
+            1,
+            PaddingConfig2d::Same,
+            true,
+            false,
+        );
+
+        // Verify `conv2d::padding_2d_pairs` dilated `Same` computes effective kernel size `eff_k = d*(k-1)+1`,
+        // stride == 0 guard, isize::MAX overflow guard, and matches Burn Flex `Explicit(2,2,2,2)` with `dilation=[2,2]`.
+        assert_eq!(
+            crate::conv2d::padding_2d_pairs(&PaddingConfig2d::Same, 8, 9, [3, 3], [1, 1], [2, 2]),
+            ((2, 2), (2, 2))
+        );
+        assert_eq!(
+            crate::conv2d::padding_2d_pairs(&PaddingConfig2d::Same, 8, 9, [3, 3], [0, 0], [1, 1]),
+            ((0, 0), (0, 0))
+        );
+        assert_eq!(crate::conv2d::output_spatial(8, 9, [3, 3], [1, 1], [2, 2], (2, 2), (2, 2)), Some([8, 9]));
+        assert_eq!(crate::conv2d::output_spatial(usize::MAX - 2, 4, [3, 3], [1, 1], [1, 1], (1, 1), (1, 1)), None);
+        let c_dil_exp = Conv2dConfig::new([6, 8], [3, 3])
+            .with_dilation([2, 2])
+            .with_padding(PaddingConfig2d::Explicit(2, 2, 2, 2))
+            .init(&dev);
+        let x_dil = Tensor::<4>::random([1, 6, 8, 9], Distribution::Normal(0.0, 1.0), &dev);
+        let exp_dil = f32s(c_dil_exp.forward(x_dil.clone()));
+        let w_dil = crate::conv2d::Conv2dW::new(
+            8,
+            6,
+            3,
+            3,
+            f32s(c_dil_exp.weight.val()),
+            c_dil_exp.bias.as_ref().map(|b| f32s(b.val())),
+        );
+        let (pad_tb, pad_lr) = crate::conv2d::padding_2d_pairs(&PaddingConfig2d::Same, 8, 9, [3, 3], [1, 1], [2, 2]);
+        let (got_dil, got_dims) = crate::conv2d::conv2d_host(
+            &ctx,
+            &f32s(x_dil),
+            &w_dil,
+            w_dil.bias.as_deref(),
+            crate::conv2d::Conv2dParams {
+                batch: 1,
+                c_in: 6,
+                in_h: 8,
+                in_w: 9,
+                stride: [1, 1],
+                dilation: [2, 2],
+                groups: 1,
+                pad_tb,
+                pad_lr,
+            },
+            ctx.threads(),
+        );
+        assert_eq!(got_dims, [1, 8, 8, 9]);
+        assert!(max_abs_diff(&got_dil, &exp_dil) < 1e-4, "dilated Same conv2d_host drift");
+
+        // 4b. Explicitly exercise CPU non-Accelerate parallel paths (`Defaults::ocr(false)`):
+        //     - `conv2d_1x1` channel-split (`c_out >= 16`) & spatial-tiled (`c_out < 16`, >= 1M MACs)
+        //     - `dw_plane_3x3_s2w` (odd & even widths, pad=0 & pad=1)
+        //     - `conv2d_small_cin` with `stride=[2,2]` (`kw=3` & `kw=5`, row-strip split)
+        //     - `conv2d_general` multi-strip parallel (`bg=1`, single-subtile & multi-subtile)
+        //     - Shared skip-connection tensor (`refcount > 1`) zero-copy read borrow!
+        let cpu_ctx = Ctx::new(Defaults::ocr(false));
+        cpu_ctx.init();
+        let check_cpu = |name: &str,
+                         in_dims: [usize; 4],
+                         ch: [usize; 2],
+                         k: [usize; 2],
+                         stride: [usize; 2],
+                         groups: usize,
+                         padding: PaddingConfig2d,
+                         with_ext_bias: bool| {
+            let conv = Conv2dConfig::new(ch, k)
+                .with_stride(stride)
+                .with_groups(groups)
+                .with_padding(padding)
+                .with_bias(true)
+                .init(&dev);
+            let x = Tensor::<4>::random(in_dims, Distribution::Normal(0.0, 0.7), &dev);
+            // Keep an extra clone alive so FlexTensor refcount > 1 (tests zero-copy borrow).
+            let x_keep_shared = x.clone();
+            if with_ext_bias {
+                let b4 = Param::initialized(
+                    ParamId::new(),
+                    Tensor::<4>::random([1, ch[1], 1, 1], Distribution::Normal(0.0, 0.4), &dev),
+                );
+                let expected = f32s(conv.forward(x.clone()).add(b4.val()));
+                let got = f32s(cpu_ctx.conv2d_bias(&conv, &b4, x));
+                let diff = max_abs_diff(&got, &expected);
+                assert!(diff < 1e-4, "{name}: max_abs_diff={diff}");
+                cpu_ctx.evict_params(&[conv.weight.id.val(), b4.id.val()]);
+            } else {
+                let expected = f32s(conv.forward(x.clone()));
+                let got = f32s(cpu_ctx.conv2d(&conv, x));
+                let diff = max_abs_diff(&got, &expected);
+                assert!(diff < 1e-4, "{name}: max_abs_diff={diff}");
+                cpu_ctx.evict_params(&[conv.weight.id.val()]);
+            }
+            drop(x_keep_shared);
+        };
+
+        // 1x1 channel-split (c_out=32 >= 16, MACs = 32 * 32 * 256 = 262K >= 128K).
+        check_cpu("cpu_1x1_ch_split", [1, 32, 16, 16], [32, 32], [1, 1], [1, 1], 1, PaddingConfig2d::Valid, true);
+        // 1x1 spatial-tiled (c_out=8 < 16, MACs = 8 * 32 * 4096 = 1.05M >= 1M).
+        check_cpu("cpu_1x1_spatial_tile", [1, 32, 64, 64], [32, 8], [1, 1], [1, 1], 1, PaddingConfig2d::Valid, true);
+        // dw_plane_3x3_s2w (odd & even widths, pad=1 & pad=0).
+        check_cpu(
+            "cpu_dw_3x3_s22_odd_p1",
+            [1, 16, 19, 23],
+            [16, 16],
+            [3, 3],
+            [2, 2],
+            16,
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            true,
+        );
+        check_cpu(
+            "cpu_dw_3x3_s22_even_p0",
+            [1, 16, 16, 20],
+            [16, 16],
+            [3, 3],
+            [2, 2],
+            16,
+            PaddingConfig2d::Valid,
+            false,
+        );
+        // small_cin RGB stem s=[2,2] kw=3 (large enough to trigger row-strip splitting).
+        check_cpu(
+            "cpu_small_cin_s22_k3_strips",
+            [1, 3, 64, 65],
+            [3, 8],
+            [3, 3],
+            [2, 2],
+            1,
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            true,
+        );
+        // small_cin s=[2,2] kw=5 (exercises fast_w2 general kw branch).
+        check_cpu(
+            "cpu_small_cin_s22_k5",
+            [1, 3, 21, 25],
+            [3, 6],
+            [5, 5],
+            [2, 2],
+            1,
+            PaddingConfig2d::Explicit(2, 2, 2, 2),
+            false,
+        );
+        // conv2d_general multi-strip parallel (single subtile per strip).
+        check_cpu(
+            "cpu_gen_strips_single_subtile",
+            [1, 16, 24, 24],
+            [16, 24],
+            [3, 3],
+            [1, 1],
+            1,
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            true,
+        );
+        // conv2d_general multi-strip parallel (multi-subtile per strip: col_len=144, out_w=64 -> tile_h=7 < strip_h).
+        check_cpu(
+            "cpu_gen_strips_multi_subtile",
+            [1, 16, 48, 64],
+            [16, 16],
+            [3, 3],
+            [1, 1],
+            1,
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            true,
+        );
+
+        // 5. take_conv2ds + RAII evict_params test (including dilated PaddingConfig2d::Same!).
+        let conv = Conv2dConfig::new([8, 12], [3, 3]).with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1)).init(&dev);
+        let x = Tensor::<4>::random([1, 8, 9, 11], Distribution::Normal(0.0, 1.0), &dev);
+        let expected = f32s(conv.forward(x.clone()));
+        let (taken, ids) = ctx.take_conv2ds(conv);
+        assert_eq!(ids.len(), 1);
+        assert_eq!(taken.weight.val().dims(), [1, 1, 1, 1]);
+        assert!(ctx.conv_cache_bytes() > 0);
+        let got = f32s(ctx.conv2d(&taken, x));
+        assert!(max_abs_diff(&got, &expected) < 1e-4, "take_conv2ds drift");
+        ctx.evict_params(&ids);
+        assert_eq!(ctx.conv_cache_bytes(), 0);
+
+        // Dilated PaddingConfig2d::Same (stride [1,1] and [2,2]) both BEFORE and AFTER take_conv2ds.
+        for stride in [[1, 1], [2, 2]] {
+            let conv_dil = Conv2dConfig::new([6, 8], [3, 3])
+                .with_stride(stride)
+                .with_dilation([2, 2])
+                .with_padding(PaddingConfig2d::Same)
+                .with_bias(true)
+                .init(&dev);
+            let b4 = Param::initialized(
+                ParamId::new(),
+                Tensor::<4>::random([1, 8, 1, 1], Distribution::Normal(0.0, 0.3), &dev),
+            );
+            let xd = Tensor::<4>::random([1, 6, 9, 11], Distribution::Normal(0.0, 0.7), &dev);
+            let exp_c = f32s(conv_dil.forward(xd.clone()));
+            let exp_cb = f32s(conv_dil.forward(xd.clone()).add(b4.val()));
+            let got_before = f32s(ctx.conv2d(&conv_dil, xd.clone()));
+            let got_b4_before = f32s(ctx.conv2d_bias(&conv_dil, &b4, xd.clone()));
+            assert!(max_abs_diff(&got_before, &exp_c) < 1e-4, "dilated Same s={stride:?} before take");
+            assert!(max_abs_diff(&got_b4_before, &exp_cb) < 1e-4, "dilated Same bias s={stride:?} before take");
+            let (taken_dil, dil_ids) = ctx.take_conv2ds(conv_dil);
+            assert_eq!(taken_dil.weight.val().dims(), [1, 1, 1, 1]);
+            let got_after = f32s(ctx.conv2d(&taken_dil, xd.clone()));
+            let got_b4_after = f32s(ctx.conv2d_bias(&taken_dil, &b4, xd));
+            assert!(max_abs_diff(&got_after, &exp_c) < 1e-4, "dilated Same s={stride:?} after take_conv2ds");
+            assert!(max_abs_diff(&got_b4_after, &exp_cb) < 1e-4, "dilated Same bias s={stride:?} after take_conv2ds");
+            ctx.evict_params(&dil_ids);
+            ctx.evict_params(&[b4.id.val()]);
+        }
+    }
+
+    #[cfg(feature = "burn")]
+    #[test]
+    fn burn_host_path_executes_linear_conv2d_and_take() {
+        use burn::nn::LinearConfig;
+        use burn::nn::PaddingConfig2d;
+        use burn::nn::conv::Conv2dConfig;
+
+        let Some(dev) = test_device() else {
+            return;
+        };
+        assert!(is_cpu_host_device(&dev), "test device must be recognized as CPU host device");
+        let ctx = Ctx::new(Defaults::ocr(false));
+        ctx.init();
+
+        // Linear before & after take_linears_tracked must run through burn-fast (incrementing gemm_calls).
+        let lin = LinearConfig::new(16, 12).init(&dev);
+        let xl = Tensor::<2>::random([5, 16], Distribution::Normal(0.0, 1.0), &dev);
+        let yl_ref = f32s(lin.forward(xl.clone()));
+        let g0 = ctx.gemm_calls.load(Ordering::Relaxed);
+        let yl_fast = f32s(ctx.linear(&lin, xl.clone()));
+        assert!(ctx.gemm_calls.load(Ordering::Relaxed) > g0, "linear bypassed burn-fast");
+        assert!(max_abs_diff(&yl_fast, &yl_ref) < 1e-4);
+
+        let (taken_lin, lin_ids) = ctx.take_linears_tracked(lin);
+        let g1 = ctx.gemm_calls.load(Ordering::Relaxed);
+        let yl_taken = f32s(ctx.linear(&taken_lin, xl));
+        assert!(ctx.gemm_calls.load(Ordering::Relaxed) > g1, "taken linear bypassed burn-fast");
+        assert!(max_abs_diff(&yl_taken, &yl_ref) < 1e-4);
+        ctx.evict_params(&lin_ids);
+
+        // Conv2d before & after take_conv2ds must run through burn-fast (incrementing gemm_calls).
+        let conv = Conv2dConfig::new([8, 12], [3, 3]).with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1)).init(&dev);
+        let xc = Tensor::<4>::random([1, 8, 9, 11], Distribution::Normal(0.0, 1.0), &dev);
+        let yc_ref = f32s(conv.forward(xc.clone()));
+        let g2 = ctx.gemm_calls.load(Ordering::Relaxed);
+        let yc_fast = f32s(ctx.conv2d(&conv, xc.clone()));
+        assert!(ctx.gemm_calls.load(Ordering::Relaxed) > g2, "conv2d bypassed burn-fast");
+        assert!(max_abs_diff(&yc_fast, &yc_ref) < 1e-4);
+
+        let (taken_conv, conv_ids) = ctx.take_conv2ds(conv);
+        let g3 = ctx.gemm_calls.load(Ordering::Relaxed);
+        let yc_taken = f32s(ctx.conv2d(&taken_conv, xc));
+        assert!(ctx.gemm_calls.load(Ordering::Relaxed) > g3, "taken conv2d bypassed burn-fast");
+        assert!(max_abs_diff(&yc_taken, &yc_ref) < 1e-4);
+        ctx.evict_params(&conv_ids);
+    }
+
+    #[cfg(feature = "burn")]
+    #[test]
+    fn ocr_fused_ops_and_bypass_match_burn_flex() {
+        use burn::module::{Param, ParamId, RunningState};
+        use burn::nn::{BatchNorm, BatchNormConfig, LinearConfig};
+
+        let Some(dev) = test_device() else {
+            return;
+        };
+        let ctx = Ctx::new(Defaults::ocr(cfg!(all(feature = "accelerate", target_vendor = "apple"))));
+        ctx.init();
+
+        // 1. BatchNorm 3D & 4D with non-trivial gamma, beta, running_mean, running_var.
+        let mut bn: BatchNorm = BatchNormConfig::new(8).with_epsilon(1e-5).init(&dev);
+        bn.gamma =
+            Param::initialized(bn.gamma.id, Tensor::<1>::from_floats([1.2, -0.7, 0.5, 2.1, 0.9, 1.5, -1.1, 0.3], &dev));
+        bn.beta =
+            Param::initialized(bn.beta.id, Tensor::<1>::from_floats([-0.3, 0.4, 0.0, -1.2, 0.8, 0.1, -0.5, 0.2], &dev));
+        bn.running_mean =
+            RunningState::new(Tensor::<1>::from_floats([0.1, -0.2, 0.5, -0.4, 0.3, 0.0, -0.1, 0.6], &dev));
+        bn.running_var = RunningState::new(Tensor::<1>::from_floats([0.5, 1.4, 0.2, 2.5, 0.8, 1.0, 0.3, 3.1], &dev));
+
+        let x3 = Tensor::<3>::random([2, 8, 19], Distribution::Normal(0.0, 1.5), &dev);
+        let y3_ref = f32s(bn.forward(x3.clone()));
+        let y3_got = f32s(ctx.batch_norm(&bn, x3));
+        assert!(max_abs_diff(&y3_got, &y3_ref) < 1e-5, "batch_norm 3D drift");
+
+        let x4 = Tensor::<4>::random([2, 8, 7, 11], Distribution::Normal(0.0, 1.5), &dev);
+        let y4_ref = f32s(bn.forward(x4.clone()));
+        let y4_got = f32s(ctx.batch_norm(&bn, x4.clone()));
+        assert!(max_abs_diff(&y4_got, &y4_ref) < 1e-5, "batch_norm 4D drift");
+        ctx.evict_params(&[bn.gamma.id.val()]);
+
+        // 2. relu, hard_sigmoid (1/6 & 0.2), hard_swish, silu.
+        let xa = Tensor::<4>::random([2, 4, 7, 9], Distribution::Normal(0.0, 3.0), &dev);
+        assert!(max_abs_diff(&f32s(ctx.relu(xa.clone())), &f32s(burn::tensor::activation::relu(xa.clone()))) == 0.0);
+        for (alpha, beta) in [(1.0 / 6.0, 0.5), (0.2, 0.5)] {
+            let hs_ref = f32s(xa.clone().mul_scalar(alpha).add_scalar(beta).clamp(0.0, 1.0));
+            let hs_got = f32s(ctx.hard_sigmoid(xa.clone(), alpha, beta));
+            assert!(max_abs_diff(&hs_got, &hs_ref) < 1e-6, "hard_sigmoid({alpha},{beta}) drift");
+
+            let hsw_ref = f32s(xa.clone().mul(xa.clone().mul_scalar(alpha).add_scalar(beta).clamp(0.0, 1.0)));
+            let hsw_got = f32s(ctx.hard_swish(xa.clone(), alpha, beta));
+            assert!(max_abs_diff(&hsw_got, &hsw_ref) < 1e-5, "hard_swish({alpha},{beta}) drift");
+        }
+        let silu_ref = f32s(burn::tensor::activation::silu(xa.clone()));
+        let silu_got = f32s(ctx.silu(xa.clone()));
+        assert!(max_abs_diff(&silu_got, &silu_ref) < 1e-5, "silu drift");
+
+        // 3. gelu 4D (both fast path and bypassed 4D Burn fallback) and gelu_unscaled 4D.
+        let c_sqrt2 = Tensor::<1>::from_floats([std::f32::consts::SQRT_2], &dev);
+        let one = Tensor::<1>::from_floats([1.0], &dev);
+        let half = Tensor::<1>::from_floats([0.5], &dev);
+        let g4_ref = f32s(with_bypass(true, || ctx.gelu(xa.clone(), c_sqrt2.clone(), one.clone(), half.clone())));
+        let g4_got = f32s(ctx.gelu(xa.clone(), c_sqrt2.clone(), one.clone(), half));
+        assert!(max_abs_diff(&g4_got, &g4_ref) < 1e-5, "gelu 4D drift");
+
+        let gu_ref = f32s(with_bypass(true, || ctx.gelu_unscaled(xa.clone(), c_sqrt2.clone(), one.clone())));
+        let gu_got = f32s(ctx.gelu_unscaled(xa, c_sqrt2, one));
+        assert!(max_abs_diff(&gu_got, &gu_ref) < 1e-5, "gelu_unscaled 4D drift");
+
+        // 4. layer_norm_raw (eps = 1e-5 & 1e-6).
+        for eps_val in [1e-5f32, 1e-6f32] {
+            let eps_p = Param::initialized(ParamId::new(), Tensor::<1>::from_floats([eps_val], &dev));
+            let gamma_p =
+                Param::initialized(ParamId::new(), Tensor::<1>::random([16], Distribution::Normal(1.0, 0.2), &dev));
+            let beta_p =
+                Param::initialized(ParamId::new(), Tensor::<1>::random([16], Distribution::Normal(0.0, 0.2), &dev));
+            let xln = Tensor::<3>::random([2, 13, 16], Distribution::Normal(0.0, 2.0), &dev);
+            let ln_ref = f32s(with_bypass(true, || ctx.layer_norm_raw(xln.clone(), &eps_p, &gamma_p, &beta_p)));
+            let ln_got = f32s(ctx.layer_norm_raw(xln, &eps_p, &gamma_p, &beta_p));
+            assert!(max_abs_diff(&ln_got, &ln_ref) < 1e-5, "layer_norm_raw({eps_val}) drift");
+            ctx.evict_params(&[gamma_p.id.val()]);
+        }
+
+        // 5. attention_f32 ([2, 8, 25, 15] and asymmetric Tq != Tk, D != Dv).
+        for ([b, h, tq, tk, d, dv], scale) in
+            [([2, 8, 25, 25, 15, 15], 1.0 / (15.0f32).sqrt()), ([2, 4, 13, 19, 16, 24], 0.25)]
+        {
+            let q = Tensor::<4>::random([b, h, tq, d], Distribution::Normal(0.0, 0.8), &dev);
+            let k = Tensor::<4>::random([b, h, tk, d], Distribution::Normal(0.0, 0.8), &dev);
+            let v = Tensor::<4>::random([b, h, tk, dv], Distribution::Normal(0.0, 0.8), &dev);
+            let att_ref = f32s(with_bypass(true, || ctx.attention_f32(q.clone(), k.clone(), v.clone(), scale)));
+            let att_got = f32s(ctx.attention_f32(q, k, v, scale));
+            assert!(max_abs_diff(&att_got, &att_ref) < 1e-4, "attention_f32 [{b},{h},{tq},{tk},{d},{dv}] drift");
+        }
+
+        // 6. with_bypass nesting + panic/unwind restoration.
+        assert!(!is_bypassed());
+        with_bypass(true, || {
+            assert!(is_bypassed());
+            with_bypass(false, || assert!(!is_bypassed()));
+            assert!(is_bypassed());
+        });
+        assert!(!is_bypassed());
+        let panicked = std::panic::catch_unwind(|| {
+            with_bypass(true, || {
+                assert!(is_bypassed());
+                panic!("simulated panic inside bypass");
+            });
+        });
+        assert!(panicked.is_err());
+        assert!(!is_bypassed(), "with_bypass must restore flag on unwind");
+
+        // 7. take_linears_tracked + evict_params.
+        let lin = LinearConfig::new(16, 12).init(&dev);
+        let xl = Tensor::<2>::random([5, 16], Distribution::Normal(0.0, 1.0), &dev);
+        let yl_ref = f32s(lin.forward(xl.clone()));
+        let (taken_lin, lin_ids) = ctx.take_linears_tracked(lin);
+        assert_eq!(lin_ids.len(), 1);
+        assert!(ctx.cache_bytes().0 > 0);
+        let yl_got = f32s(ctx.linear(&taken_lin, xl));
+        assert!(max_abs_diff(&yl_got, &yl_ref) < 1e-4);
+        ctx.evict_params(&lin_ids);
+        assert_eq!(ctx.cache_bytes().0, 0);
+
+        // 8. Zero-dim empty tensor guards on softmax, layer_norm, layer_norm_raw, attention_f32.
+        let empty3 = Tensor::<3>::zeros([0, 4, 8], &dev);
+        assert_eq!(ctx.softmax(empty3.clone(), 2).dims(), [0, 4, 8]);
+        let ln_mod = burn::nn::LayerNormConfig::new(8).init(&dev);
+        assert_eq!(ctx.layer_norm(&ln_mod, 1e-5, empty3.clone()).dims(), [0, 4, 8]);
+        let eps_p = Param::initialized(ParamId::new(), Tensor::<1>::from_floats([1e-5], &dev));
+        let g_p = Param::initialized(ParamId::new(), Tensor::<1>::ones([8], &dev));
+        let b_p = Param::initialized(ParamId::new(), Tensor::<1>::zeros([8], &dev));
+        assert_eq!(ctx.layer_norm_raw(empty3, &eps_p, &g_p, &b_p).dims(), [0, 4, 8]);
+        ctx.evict_params(&[eps_p.id.val()]);
+        let q0 = Tensor::<4>::zeros([1, 2, 0, 8], &dev);
+        let k0 = Tensor::<4>::zeros([1, 2, 4, 8], &dev);
+        let v0 = Tensor::<4>::zeros([1, 2, 4, 8], &dev);
+        assert_eq!(ctx.attention_f32(q0, k0, v0, 0.25).dims(), [1, 2, 0, 8]);
+
+        // 9. Bypass parity for swoosh, bias_norm, bypass, glu, and scale_add_t.
+        let xs = Tensor::<3>::random([2, 7, 16], Distribution::Normal(0.0, 2.0), &dev);
+        let sw_a = Tensor::<1>::from_floats([1.0], &dev);
+        let sw_b = Tensor::<1>::from_floats([0.08], &dev);
+        let sw_one = Tensor::<1>::from_floats([1.0], &dev);
+        let sw_d = Tensor::<1>::from_floats([0.313_261_7], &dev);
+        let sw_ref = f32s(with_bypass(true, || {
+            ctx.swoosh(xs.clone(), sw_a.clone(), sw_b.clone(), sw_one.clone(), sw_d.clone())
+        }));
+        let sw_got = f32s(ctx.swoosh(xs.clone(), sw_a, sw_b, sw_one, sw_d));
+        assert!(max_abs_diff(&sw_got, &sw_ref) < 1e-5, "swoosh bypass drift");
+
+        let bn_bias = Tensor::<1>::random([16], Distribution::Normal(0.0, 0.5), &dev);
+        let e1 = Tensor::<1>::from_floats([2.0], &dev);
+        let e2 = Tensor::<1>::from_floats([-0.5], &dev);
+        let bn_scale = Tensor::<1>::from_floats([1.25], &dev);
+        let bnorm_ref = f32s(with_bypass(true, || {
+            ctx.bias_norm(xs.clone(), bn_bias.clone(), e1.clone(), e2.clone(), bn_scale.clone())
+        }));
+        let bnorm_got = f32s(ctx.bias_norm(xs.clone(), bn_bias, e1, e2, bn_scale));
+        assert!(max_abs_diff(&bnorm_got, &bnorm_ref) < 1e-5, "bias_norm bypass drift");
+
+        let base = Tensor::<3>::random([2, 7, 16], Distribution::Normal(0.0, 1.0), &dev);
+        let c_vec = Tensor::<1>::random([16], Distribution::Normal(0.5, 0.2), &dev);
+        let byp_ref = f32s(with_bypass(true, || ctx.bypass(base.clone(), xs.clone(), c_vec.clone())));
+        let byp_got = f32s(ctx.bypass(base, xs.clone(), c_vec));
+        assert!(max_abs_diff(&byp_got, &byp_ref) < 1e-5, "bypass op bypass drift");
+
+        let glu_ref = f32s(with_bypass(true, || ctx.glu(xs.clone(), 8)));
+        let glu_got = f32s(ctx.glu(xs, 8));
+        assert!(max_abs_diff(&glu_got, &glu_ref) < 1e-5, "glu bypass drift");
+
+        let res3 = Tensor::<3>::random([2, 12, 9], Distribution::Normal(0.0, 1.0), &dev);
+        let y3t = Tensor::<3>::random([2, 9, 12], Distribution::Normal(0.0, 1.0), &dev);
+        let sc3 = Tensor::<1>::random([12], Distribution::Normal(0.5, 0.2), &dev);
+        let sat_ref = f32s(with_bypass(true, || ctx.scale_add_t(res3.clone(), y3t.clone(), sc3.clone())));
+        let sat_got = f32s(ctx.scale_add_t(res3, y3t, sc3));
+        assert!(max_abs_diff(&sat_got, &sat_ref) < 1e-5, "scale_add_t bypass drift");
     }
 }

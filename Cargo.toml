@@ -9,7 +9,7 @@ rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/codixor/burn-fast"
 readme = "README.md"
-description = "High-performance CPU kernels for Burn: AVX-512/AVX2/SSE2/NEON/WASM SIMD ops, Apple Accelerate & AMX, INT8 VNNI/AVX2/sdot SmoothQuant GEMM, and zero-copy packed INT4/INT8 weights"
+description = "High-performance CPU kernels for Burn: AVX-512/AVX2/SSE2/NEON/WASM SIMD ops, Conv2d, Apple Accelerate & AMX, INT8 VNNI/AVX2/sdot SmoothQuant GEMM, block-quantized GEMV, and zero-copy packed INT4/INT8 weights"
 keywords = ["burn", "deep-learning", "simd", "quantization", "gemm"]
 categories = ["science", "algorithms"]
 build = "build.rs"
@@ -18,18 +18,20 @@ build = "build.rs"
 crate-type = ["rlib"]
 
 [dependencies]
-burn = { version = "=0.22.1", default-features = false, features = ["std"] }
-burn-store = { version = "=0.22.1", default-features = false, features = ["std"] }
-bytes = "1.10"
+burn = { version = "=0.22.1", default-features = false, features = ["std"], optional = true }
+burn-store = { version = "=0.22.1", default-features = false, features = ["std"], optional = true }
+bytes = { version = "1.10", optional = true }
 gemm = { version = "=0.19.0", default-features = false, features = ["std", "rayon"] }
 rayon = "1.12"
-serde_json = { version = "1.0", default-features = false, features = ["std"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"], optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 
 [features]
 default = ["flex"]
+# Burn tensor / module integration (`conv2d`, `pack`, `pack8`, `quant`, Burn methods on `fast::Ctx`, `bind_fast!`).
+burn = ["dep:burn", "dep:burn-store", "dep:bytes", "dep:serde_json"]
 # Burn Flex CPU backend: in-place host buffers and threaded element-wise ops on Flex tensors.
-flex = ["burn/flex", "burn/simd"]
+flex = ["burn", "burn/flex", "burn/simd"]
 # Apple Accelerate (official AMX on M1-M3, SME on M4+, and iOS) cblas_sgemm / cblas_sgemv.
 # Preferred on Apple Silicon; takes precedence over `apple-amx` in `Ctx::sgemm*` when both are enabled.
 accelerate = []
@@ -37,9 +39,9 @@ accelerate = []
 # Activates on Apple M1-M3 only (falls back to NEON on M4+ SME / iOS A-series).
 # Apple-target-only opt-in: do NOT enable on Linux or Android aarch64.
 # Prefer `accelerate` on Apple Silicon; when both are enabled, `accelerate` takes precedence in `Ctx::sgemm*`.
-apple-amx = ["gemm/experimental-apple-amx", "burn/apple-amx"]
+apple-amx = ["gemm/experimental-apple-amx", "burn?/apple-amx"]
 # Enable x86-64-v4 (AVX-512) support in `gemm` and `burn`.
-x86-v4 = ["gemm/x86-v4", "burn/x86-v4"]
+x86-v4 = ["gemm/x86-v4", "burn?/x86-v4"]
 # Browser profile clock (`performance.now()`) for `prof` on wasm32.
 web = ["dep:wasm-bindgen"]
 
