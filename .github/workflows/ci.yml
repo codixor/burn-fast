@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 & wasm32
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy (default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (x86-v4)
+        run: cargo clippy --locked --all-targets --features x86-v4 -- -D warnings
+      - name: Clippy (no-default-features)
+        run: cargo clippy --locked --no-default-features -- -D warnings
+      - name: Test (default features)
+        run: cargo test --locked
+      - name: Test (x86-v4)
+        run: cargo test --locked --features x86-v4
+      - name: Check wasm32-unknown-unknown
+        run: cargo check --locked --target wasm32-unknown-unknown
+      - name: Check wasm32-unknown-unknown (web)
+        run: cargo check --locked --target wasm32-unknown-unknown --features web
+      - name: Check wasm32-unknown-unknown (+simd128)
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+        run: cargo check --locked --target wasm32-unknown-unknown
+
+  macos-arm64:
+    name: macOS Apple Silicon (Accelerate & AMX)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (accelerate)
+        run: cargo clippy --locked --all-targets --features accelerate -- -D warnings
+      - name: Clippy (apple-amx)
+        run: cargo clippy --locked --all-targets --features apple-amx -- -D warnings
+      - name: Clippy (accelerate, apple-amx)
+        run: cargo clippy --locked --all-targets --features accelerate,apple-amx -- -D warnings
+      - name: Test (default features)
+        run: cargo test --locked
+      - name: Test (accelerate)
+        run: cargo test --locked --features accelerate
+      - name: Test (apple-amx)
+        run: cargo test --locked --features apple-amx
+      - name: Test (accelerate, apple-amx)
+        run: cargo test --locked --features accelerate,apple-amx
+
+  cargo-deny:
+    name: Supply-Chain Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Run cargo deny
+        run: cargo deny --locked -L error check

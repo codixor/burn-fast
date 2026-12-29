@@ -1,0 +1,6 @@
+# Portable Cargo configuration.
+# Never set `-C target-cpu=native` here; SIMD dispatch (AVX-512F/VNNI, AVX2+FMA,
+# SSE2, NEON/FEAT_DotProd, Apple AMX/Accelerate) happens at runtime or via explicit
+# Cargo features (`accelerate`, `apple-amx`, `x86-v4`).
+[term]
+color = "auto"
