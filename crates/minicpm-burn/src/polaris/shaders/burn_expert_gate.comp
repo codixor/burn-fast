@@ -1,0 +1,25 @@
+#version 460
+layout(local_size_x=256) in;
+#include "burn_kblocks.glsl"
+// 16 selected experts, each with two 512 x 2048 Q4_K projections.
+// Each workgroup writes eight rows of one projection, in original slot order.
+layout(push_constant) uniform P {
+    Addresses experts; I32 slots; U32 x; F32 gate; F32 up; uint up_offset;
+} p;
+void main() {
+    uint slot = gl_WorkGroupID.y;
+    uint row = gl_WorkGroupID.x * 8u + WARP;
+    bool up = gl_WorkGroupID.z != 0;
+    U8 w = U8(p.experts.v[p.slots.v[slot]] + (up ? p.up_offset : 0u));
+    F32 scales = F32(uint64_t(p.x) + 2048u);
+    precise float acc = 0.0;
+    for (uint s = 0; s < 8; s += 4) {
+        [[unroll]] for (uint j = 0; j < 4; ++j)
+            accumulate_block(w, p.x, scales, row * 8u + s + j, s + j, acc);
+    }
+    float y = warp_sum(acc);
+    if (LANE == 0) {
+        if (up) p.up.v[slot * 512u + row] = y;
+        else p.gate.v[slot * 512u + row] = y;
+    }
+}

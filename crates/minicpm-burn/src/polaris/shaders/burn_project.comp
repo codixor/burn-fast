@@ -1,0 +1,24 @@
+#version 460
+layout(local_size_x=256) in;
+#include "burn_kblocks.glsl"
+// Pair independent projections when both use the same K-block encoding.
+layout(push_constant) uniform P {
+    U8 a; U8 b; U32 x; F32 y; F32 z; uint rows_a; uint blocks;
+} p;
+void main() {
+    uint r = gl_WorkGroupID.x * 8u + WARP;
+    bool second = r >= p.rows_a;
+    uint row = second ? r - p.rows_a : r;
+    U8 w = second ? p.b : p.a;
+    F32 scales = F32(uint64_t(p.x) + p.blocks * 256u);
+    precise float acc = 0.0;
+    for (uint s = 0; s < p.blocks; s += 2u) {
+        accumulate_block(w, p.x, scales, row*p.blocks+s, s, acc);
+        accumulate_block(w, p.x, scales, row*p.blocks+s+1u, s+1u, acc);
+    }
+    float a = warp_sum(acc);
+    if (LANE == 0) {
+        if (second) p.z.v[row] = a;
+        else p.y.v[row] = a;
+    }
+}

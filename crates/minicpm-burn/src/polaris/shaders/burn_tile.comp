@@ -1,0 +1,67 @@
+#version 460
+// Small expert groups on Polaris. Eight positions by 64 output rows.
+// Preserve gemm_f_dp's FP16 operands and column-ordered FP32 FMAs.
+// Dense projections use separate workgroups for each eight rows of X.
+layout(local_size_x=256) in;
+#include "common.glsl"
+#include "deq.glsl"
+layout(buffer_reference, std430, buffer_reference_align=8) readonly buffer Tiles { uint64_t v[]; };
+layout(push_constant) uniform P {
+    Tiles tiles; uint64_t dense; F32 x; I32 xrow; F32 y;
+    uint count; uint cols; uint ys; uint rows; uint steps; uint act; float scale;
+} p;
+shared uint wt[32*64], actv[8*32];
+void main() {
+    uint tid = gl_LocalInvocationID.x, rr = gl_WorkGroupID.x * 64u;
+    uint tile = gl_WorkGroupID.y, m, n;
+    U8 w;
+    if (uint64_t(p.tiles) != 0ul) {
+        uint64_t bounds = p.tiles.v[2u*tile+1u];
+        w = U8(p.tiles.v[2u*tile]);
+        m = uint(bounds); n = uint(bounds>>32);
+    } else {
+        m = 8u*tile; n = min(8u,p.count-m); w = U8(p.dense);
+    }
+    uint row = tid & 63u, col = tid>>6;
+    for (uint a=0; a<n; a+=8) {
+        uint xr = a+(tid>>5), ix = m+xr;
+        uint xbase = 0;
+        if (xr<n) xbase = (uint64_t(p.xrow)!=0ul ? uint(p.xrow.v[ix]) : ix)*p.cols;
+        precise vec2 acc=vec2(0.0);
+        for (uint kb=0; kb<p.steps; ++kb) {
+            uint pair = tid & 31u;
+            if (xr<n) {
+                uint o = xbase + kb*64u + 2u*pair;
+                actv[tid] = packHalf2x16(clamp(vec2(p.x.v[o],p.x.v[o+1]),vec2(-65504.),vec2(65504.)));
+            }
+            [[unroll]] for (uint r=0;r<2;r++) {
+                uint wr = (tid>>3)+32u*r, j = tid&7u;
+                float v[8];
+                deq8(w, (rr+wr)*rowb(p.cols)+(kb>>2)*SBB, (kb&3u)*8u+j, v);
+                [[unroll]] for (uint z=0;z<4;z++)
+                    wt[(j*4u+z)*64u+wr]=packHalf2x16(vec2(v[z*2],v[z*2+1]));
+            }
+            barrier();
+            if (a+col<n) {
+                [[unroll]] for (uint k=0; k<32; ++k) {
+                    vec2 b = unpackHalf2x16(wt[k*64u+row]);
+                    vec2 x0 = unpackHalf2x16(actv[col*32u+k]);
+                    acc.x = fma(x0.y,b.y,fma(x0.x,b.x,acc.x));
+                    if (a+col+4u<n) {
+                        vec2 x1 = unpackHalf2x16(actv[(col+4u)*32u+k]);
+                        acc.y = fma(x1.y,b.y,fma(x1.x,b.x,acc.y));
+                    }
+                }
+            }
+            barrier();
+        }
+        [[unroll]] for(uint z=0;z<2;z++) {
+            uint c = a+col+4u*z;
+            if (c<n) {
+                uint i = (m+c)*p.ys+rr+row;
+                float y = acc[z]*p.scale;
+                p.y.v[i] = p.act==1u ? silu(p.y.v[i])*y : y;
+            }
+        }
+    }
+}

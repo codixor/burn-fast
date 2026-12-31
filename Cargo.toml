@@ -1,4 +1,5 @@
 [workspace]
+members = ["crates/residency", "crates/minicpm-pack"]
 resolver = "3"
 
 [package]
@@ -14,10 +15,16 @@ keywords = ["burn", "deep-learning", "simd", "quantization", "gemm"]
 categories = ["science", "algorithms"]
 build = "build.rs"
 
+[[example]]
+name = "inspect_minicpm_bpk"
+required-features = ["burn"]
+
 [lib]
 crate-type = ["rlib"]
 
 [dependencies]
+burn-fast-minicpm-pack = { version = "0.1.0", path = "crates/minicpm-pack", optional = true }
+burn-fast-residency = { version = "0.1.0", path = "crates/residency", optional = true }
 burn = { version = "=0.22.1", default-features = false, features = ["std"], optional = true }
 burn-store = { version = "=0.22.1", default-features = false, features = ["std"], optional = true }
 bytes = { version = "1.10", optional = true }
@@ -27,6 +34,8 @@ serde_json = { version = "1.0", default-features = false, features = ["std"], op
 wasm-bindgen = { version = "0.2", optional = true }
 
 [features]
+minicpm-pack = ["dep:burn-fast-minicpm-pack", "residency"]
+residency = ["dep:burn-fast-residency"]
 default = ["flex"]
 # Burn tensor / module integration (`conv2d`, `pack`, `pack8`, `quant`, Burn methods on `fast::Ctx`, `bind_fast!`).
 burn = ["dep:burn", "dep:burn-store", "dep:bytes", "dep:serde_json"]

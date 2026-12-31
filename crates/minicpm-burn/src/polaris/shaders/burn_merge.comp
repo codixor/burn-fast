@@ -1,0 +1,27 @@
+#version 460
+// One 128-wide head with 16 ordered splits. Like attn_merge, with
+// MiniCPM5's separate gate projection and the Q8 input of the O projection.
+layout(local_size_x=128) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 part; F32 gate; U8 q; } p;
+shared float weights[16];
+void main() {
+    uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, i = h*128u+d;
+    uint base = h * 16u * 130u;
+    if (d<16u) weights[d] = p.part.v[base + d*130u+128u];
+    barrier();
+    float m = uintBitsToFloat(0xff800000u);
+    for (uint j=0; j<16; ++j) m = max(m, weights[j]);
+    barrier();
+    if (d<16u) weights[d] = expf_(weights[d]-m);
+    barrier();
+    precise float l=0.0, o=0.0;
+    for (uint j=0; j<16; ++j) {
+        l = fma(p.part.v[base+j*130u+129u], weights[j], l);
+        o = fma(p.part.v[base+j*130u+d], weights[j], o);
+    }
+    precise float v = fdiv(o,l)*sigmoid(p.gate.v[i]);
+    float mx = warp_max(abs(v)), id = mx>0.0 ? rcp_d(127.0,mx) : 0.0;
+    p.q.v[i] = uint8_t(int(roundEven(v * id)) & 255);
+    if ((d&31u)==0u) F32(uint64_t(p.q)+4096u).v[i/32u] = rcp_d(mx,127.0);
+}

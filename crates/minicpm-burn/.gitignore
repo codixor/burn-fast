@@ -1,0 +1,7 @@
+/target/
+*.bpk
+*.gguf
+*.safetensors
+*.spv
+*.exe
+__pycache__/

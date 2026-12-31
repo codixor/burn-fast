@@ -1,0 +1,54 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+// One workgroup. Compact expert ranges, the inverse permutation, all three
+// matrix tile arrays and two indirect dispatch records in the same pass.
+// One thread per expert, at most 128 tokens, hence one 128-row tile per expert.
+layout(push_constant) uniform P {
+    I32 ids; I32 xrow; I32 inv; U64 addresses; U64 tiles; U32 commands;
+    uint n; uint k; uint pairs; uint up; uint down; uint gu_groups; uint dn_groups;
+} p;
+shared uint count[256];
+shared uint first[256];
+shared uint tile[256];
+void main() {
+    uint e = gl_LocalInvocationIndex;
+    uint n = 0;
+    if (e < p.n) {
+        for (uint i = 0u; i < p.pairs; ++i) if (p.ids.v[i] == int(e)) ++n;
+    }
+    count[e] = n;
+    barrier();
+    if (e == 0u) {
+        uint base = 0u, activeCount = 0u;
+        for (uint i = 0u; i < p.n; ++i) {
+            first[i] = base;
+            tile[i] = activeCount;
+            base += count[i];
+            if (count[i] != 0u) ++activeCount;
+        }
+        p.commands.v[0] = p.gu_groups;
+        p.commands.v[1] = activeCount;
+        p.commands.v[2] = 1u;
+        p.commands.v[3] = p.dn_groups;
+        p.commands.v[4] = activeCount;
+        p.commands.v[5] = 1u;
+    }
+    barrier();
+    if (n == 0u) return;
+    uint dst = first[e];
+    uint64_t addr = p.addresses.v[e];
+    uint64_t range = uint64_t(dst) | (uint64_t(n) << 32);
+    for (uint m = 0u; m < 3u; ++m) {
+        uint j = 2u * (tile[e] + m*p.n);
+        p.tiles.v[j] = addr + uint64_t(m == 0u ? 0u : (m == 1u ? p.up : p.down));
+        p.tiles.v[j+1u] = range;
+    }
+    for (uint i = 0u; i < p.pairs; ++i) {
+        if (p.ids.v[i] == int(e)) {
+            p.xrow.v[dst] = int(i/p.k);
+            p.inv.v[i] = int(dst++);
+        }
+    }
+}

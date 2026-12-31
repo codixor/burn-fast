@@ -1,0 +1,77 @@
+[
+  [
+    0.5200377,
+    "err",
+    "Burn VRAM policy: available=7519494144 limit=6767544729 reserve=751949415 bytes (90% of live free VRAM)"
+  ],
+  [
+    8.3135599,
+    "err",
+    "Burn split: 5068 MiB VRAM replicas, 7826 MiB mapped RAM, 2798/4320 slots, async queue=true"
+  ],
+  [
+    8.3227992,
+    "err",
+    "BURN_READY prefill_tokens: 0, prefill_seconds: 0.000000000, decode_steps: 0, decode_seconds: 0.000000000, processed_tokens: 0, cache_bytes: 5314854912, checks: 805, min_free: 1390043136, min_margin: 638093721, opening_floor: 751949415, below_reserve: 0"
+  ],
+  [
+    9.4245517,
+    "err",
+    "BURN_TURN prefill_tokens: 27, prefill_seconds: 1.058664700, decode_steps: 1, decode_seconds: 0.040377900, processed_tokens: 28, cache_bytes: 5314854912, checks: 820, min_free: 1382637568, min_margin: 630688153, opening_floor: 751949415, below_reserve: 0"
+  ],
+  [
+    9.4245091,
+    "out",
+    "Paris"
+  ],
+  [
+    10.4494337,
+    "out",
+    "طوكيو"
+  ],
+  [
+    10.4495972,
+    "err",
+    "BURN_TURN prefill_tokens: 62, prefill_seconds: 0.807783700, decode_steps: 6, decode_seconds: 0.216646000, processed_tokens: 96, cache_bytes: 5314854912, checks: 837, min_free: 1369464832, min_margin: 617515417, opening_floor: 751949415, below_reserve: 0"
+  ],
+  [
+    12.2141346,
+    "err",
+    "BURN_TURN prefill_tokens: 26, prefill_seconds: 0.485941400, decode_steps: 29, decode_seconds: 1.278521100, processed_tokens: 151, cache_bytes: 5314854912, checks: 871, min_free: 1369464832, min_margin: 617515417, opening_floor: 751949415, below_reserve: 0"
+  ],
+  [
+    12.2140906,
+    "out",
+    "The sky looks blue because sunlight is scattered by molecules in the atmosphere, and blue light is scattered more than other colors due to its shorter wavelength."
+  ],
+  [
+    14.7708644,
+    "err",
+    "BURN_TURN prefill_tokens: 64, prefill_seconds: 0.748150700, decode_steps: 49, decode_seconds: 1.807863000, processed_tokens: 264, cache_bytes: 5314854912, checks: 925, min_free: 1369464832, min_margin: 617515417, opening_floor: 751949415, below_reserve: 0"
+  ],
+  [
+    14.7707808,
+    "out",
+    "يطفو الخشب على الماء لأن كثافته أقل من كثافة الماء."
+  ],
+  [
+    14.7733616,
+    "err",
+    "Burn live cache: checks=95 shrinks=0 grows=0 bytes=5314854912 min_free=1369464832 peak_used=6150029312 decode_checks=85 peak_bp=8179 below_reserve=0 min_room=617515417"
+  ],
+  [
+    14.7737703,
+    "err",
+    "verified GPU routes=114048 graph recordings=1 replays=85 promotions=1853 prompt_tokens=179 decode_steps=85"
+  ],
+  [
+    14.7756405,
+    "err",
+    "Burn VRAM finish: free=1369464832 used=6150029312 allocated=6149487656 remaining=617515417 bytes reserve=751949415"
+  ],
+  [
+    14.7757022,
+    "err",
+    "BURN_FINAL prefill_tokens: 64, prefill_seconds: 0.748150700, decode_steps: 49, decode_seconds: 1.807863000, processed_tokens: 264, cache_bytes: 5314854912, checks: 927, min_free: 1369464832, min_margin: 617515417, opening_floor: 751949415, below_reserve: 0"
+  ]
+]

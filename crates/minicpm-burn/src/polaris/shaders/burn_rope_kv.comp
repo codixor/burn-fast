@@ -1,0 +1,28 @@
+#version 460
+// MiniCPM5. One group per Q or KV head. All rotate the same 64 pairs.
+// Only the KV groups write the two contiguous FP16 caches.
+layout(local_size_x=64) in;
+#include "common.glsl"
+layout(push_constant) uniform P {
+    F32 q; F32 k; F32 v; U16 kc; U16 vc; I32 step; TS_T ts;
+} p;
+void main() {
+    uint head = gl_WorkGroupID.x, i = gl_LocalInvocationID.x;
+    bool kv = head >= 32u;
+    uint j = (kv ? head-32u : head)*128u+i;
+    uint pos = uint(p.step.v[0]);
+    float sn, cs;
+    rope_cs(POS_T(pos), p.ts, i, sn, cs);
+    float a = kv ? p.k.v[j] : p.q.v[j], b = kv ? p.k.v[j+64] : p.q.v[j+64];
+    float lo = a * cs - b * sn, hi = a * sn + b * cs;
+    if (kv) {
+        uint dst = pos*256u+j;
+        p.kc.v[dst] = uint16_t(f2h(lo));
+        p.kc.v[dst+64] = uint16_t(f2h(hi));
+        p.vc.v[dst] = uint16_t(f2h(p.v.v[j]));
+        p.vc.v[dst+64] = uint16_t(f2h(p.v.v[j+64]));
+    } else {
+        p.q.v[j] = lo;
+        p.q.v[j+64] = hi;
+    }
+}

@@ -1,5 +1,16 @@
 # `burn-fast`
 
+**[MiniCPM5 Vulkan for RX 580](crates/minicpm-burn/README.md)** · [Rust example](crates/minicpm-burn/examples/polaris_chat.rs) · [Measured results and verification](crates/minicpm-burn/benchmarks/rx580/README.md)
+
+The standalone `burn-fast-minicpm` crate runs MiniCPM5-15B-A2.5B Q4_K_M using a
+Burn 0.22.1 backend with GPU-readable RAM and a dynamic VRAM cache. Its Polaris
+feature keeps at least 10% of opening available VRAM in reserve and raises the
+floor with usable capacity. The saved four-turn RX 580 run measured 25.42
+decode tokens/s. No model files are bundled. The root library keeps its
+existing default features.
+
+[MiniCPM5 K-block Burnpack](docs/MINICPM-PACK.md) and [optional GPU expert residency policy](docs/GPU-RESIDENCY.md) for split RAM/VRAM backends.
+
 High-performance CPU kernels, `Conv2d` vision/OCR fast paths, quantized GEMM/GEMV, and zero-copy packed weight formats for [Burn](https://burn.dev) 0.22.1 — plus standalone no-Burn CPU builds via `--no-default-features`.
 
 ## Features & Capabilities
@@ -136,4 +147,6 @@ cargo deny --locked -L error check
 
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0` ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
+The main library is dual-licensed under `MIT OR Apache-2.0` ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
+The Polaris shaders and dispatch port have [separate licensing](crates/minicpm-burn/NOTICE.md).
+Uses RustingStrata by Vasyl Trefilov.

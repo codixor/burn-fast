@@ -1,0 +1,50 @@
+[package]
+name = "burn-fast-minicpm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "MiniCPM5 on Burn WGPU or Vulkan with bounded expert residency. Uses RustingStrata by Vasyl Trefilov."
+repository = "https://github.com/codixor/burn-fast"
+license-file = "NOTICE.md"
+readme = "README.md"
+
+# Isolate the WGSL runtime from feature unification with unrelated GPU compilers.
+[workspace]
+resolver = "3"
+
+[dependencies]
+anyhow = "1"
+burn-fast-minicpm-pack = { path = "../minicpm-pack", version = "0.1.0" }
+burn-fast-residency = { path = "../residency", version = "0.1.0", optional = true }
+burn-std = { version = "=0.22.1", optional = true, default-features = false, features = ["std"] }
+ciborium = "0.2"
+serde = { version = "1", features = ["derive"] }
+tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
+burn-backend = { version = "=0.22.1", default-features = false, features = ["std"], optional = true }
+burn-wgpu = { version = "=0.22.1", default-features = false, features = ["std", "template"], optional = true }
+cubecl = { version = "=0.11.4", default-features = false, features = ["std", "wgpu", "stdlib"], optional = true }
+ash = { version = "0.38", default-features = false, optional = true }
+bytemuck = { version = "1", optional = true }
+sysinfo = { version = "0.39", default-features = false, features = ["system"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", optional = true, features = ["Win32_System_SystemInformation"] }
+
+[features]
+default = ["gpu"]
+polaris = ["dep:burn-fast-residency","dep:burn-std","dep:burn-backend","dep:ash","ash/loaded","ash/std","ash/debug","dep:bytemuck","dep:sysinfo","dep:windows-sys"]
+gpu = ["dep:burn-fast-residency", "dep:burn-std", "dep:burn-backend", "dep:burn-wgpu", "dep:cubecl", "dep:ash", "dep:bytemuck", "dep:sysinfo", "dep:windows-sys"]
+
+[[example]]
+name = "polaris_chat"
+required-features = ["polaris"]
+
+[dev-dependencies]
+naga = { version = "=30.0.2", features = ["wgsl-in"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

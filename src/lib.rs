@@ -36,6 +36,11 @@ pub use burn;
 #[cfg(feature = "burn")]
 pub mod conv2d;
 pub mod fast;
+#[cfg(feature = "minicpm-pack")]
+pub use burn_fast_minicpm_pack as minicpm_pack;
+/// Backend-neutral tiered expert cache policy. No inference is performed here.
+#[cfg(feature = "residency")]
+pub use burn_fast_residency as residency;
 #[cfg(feature = "burn")]
 pub mod pack;
 #[cfg(feature = "burn")]
