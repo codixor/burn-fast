@@ -118,7 +118,18 @@ impl Model {
         preflight(host)?;
         let budget = Budget::new(gpu.heap()?);
         let base = info.weight_bytes - host + (LAYERS * 2 * CONTEXT * KV * 4) as u64 + 32 * MIB;
-        budget.initial(base, options.cache_limit_bytes)?;
+        // UMA host banks and device allocations compete for physical pages.
+        // Account for banks before loading them, keep host headroom, and
+        // avoid retaining a second copy of those same experts on shared RAM.
+        let ceiling = if gpu.integrated() {
+            let required = host.checked_add(base + 608 * MIB).context("UMA size overflow")?;
+            preflight(required)?;
+            budget.initial(host + base, 0)?;
+            0
+        } else {
+            options.cache_limit_bytes
+        };
+        budget.initial(base, ceiling)?;
         let embed = Raw::load(&pack, "token_embd.weight", VOCAB)?;
         let kind = words(&gpu, &[embed.kind]);
         let mut blocks = Vec::with_capacity(LAYERS);
@@ -142,7 +153,7 @@ impl Model {
         check_loading(&gpu, &budget)?;
         let head = Mat::load(&gpu, &pack, "output.weight")?;
         let ranks = (0..TOP as u32).map(|i| words(&gpu, &[i])).collect();
-        let mut cache = Cache::new(banks, budget, base, options.cache_limit_bytes)?;
+        let mut cache = Cache::new(banks, budget, base, ceiling)?;
         cache.boundary(&gpu)?;
         Ok(Self { gpu, info, text, embed, kind, blocks, last_norm, head, ranks, cache, history: vec![], failed: false })
     }
@@ -235,7 +246,8 @@ impl Model {
     }
     /// Drain the queue, release retained handles, then ask Burn to clean unused pools.
     pub fn finish(self) -> Result<()> {
-        self.gpu.barrier()?;
+        self.cache.check_final(&self.gpu)?;
+        ensure!(self.stats().samples.below_reserve == 0, "sampled VRAM reserve breach");
         let client = self.gpu.client.clone();
         drop(self);
         client.memory_cleanup().map_err(|e| anyhow::anyhow!("Burn cleanup failed: {e:?}"))

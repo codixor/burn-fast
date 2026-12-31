@@ -58,6 +58,12 @@ jobs:
           cargo test --locked --no-default-features --features polaris
           cargo clippy --locked --no-default-features --features polaris --all-targets -- -D warnings
           cargo test --locked
+          cargo test --locked --no-default-features --features vulkan
+          cargo clippy --locked --no-default-features --features vulkan --all-targets -- -D warnings
+          cargo tree --locked --no-default-features --features vulkan --edges normal --prefix none > "$RUNNER_TEMP/combined.txt"
+          if grep -Ei '^(burn-(cpu|ndarray|candle|tch)|rusting[-_]?strata)( |$)' "$RUNNER_TEMP/combined.txt"; then
+            exit 1
+          fi
           cargo tree --locked --no-default-features --features polaris --edges normal --prefix none > "$RUNNER_TEMP/runtime.txt"
           if grep -Ei '^(burn-(cpu|ndarray|wgpu)|rusting[-_]?strata)( |$)' "$RUNNER_TEMP/runtime.txt"; then
             exit 1

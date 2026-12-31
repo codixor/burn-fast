@@ -22,6 +22,14 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(result["samples"], 927)
         self.assertEqual(result["min_margin_bytes"], 617515417)
 
+    def test_combined_vulkan_rx580(self):
+        events = json.loads((HERE / "vulkan-rx580.json").read_text(encoding="utf-8"))
+        result = verify(events)
+        self.assertAlmostEqual(result["tokens_per_s"], 85 / 3.3674723)
+        self.assertEqual(result["matched_replies"], 4)
+        self.assertEqual(result["samples"], 927)
+        self.assertEqual(result["min_margin_bytes"], 617515417)
+
     def test_changed_answer(self):
         self.corrupt("Paris", "Paris", "PARIS")
 

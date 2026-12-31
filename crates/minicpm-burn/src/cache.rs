@@ -58,7 +58,7 @@ impl Cache {
     pub fn new(banks: Vec<Bank>, budget: Budget, base: u64, ceiling: u64) -> Result<Self> {
         let layout = banks.iter().map(|b| (b.cost(), EXPERTS)).collect::<Vec<_>>();
         let target = budget.initial(base, ceiling)?;
-        let ceiling = target.min(layout.iter().map(|&(s, n)| (s * n) as u64).sum::<u64>());
+        let ceiling = ceiling.min(layout.iter().map(|&(s, n)| (s * n) as u64).sum::<u64>());
         let layers =
             banks.into_iter().map(|bank| Table { bank, contents: vec![], policy: Layer::new(EXPERTS, 0) }).collect();
         let mut c = Self {
@@ -72,7 +72,7 @@ impl Cache {
             stats: Stats::default(),
             admission: 0,
         };
-        c.resize(ceiling)?;
+        c.resize(target.min(ceiling))?;
         Ok(c)
     }
     fn resize(&mut self, target: u64) -> Result<()> {
@@ -100,6 +100,13 @@ impl Cache {
     fn held(&self, g: &Device) -> u64 {
         let reserved = g.client.memory_report(cubecl::MemoryScope::Device).usage().bytes_reserved;
         reserved.max(self.base + self.stats.cache_bytes)
+    }
+    pub(crate) fn check_final(&self, g: &Device) -> Result<()> {
+        g.barrier()?;
+        let heap = g.heap()?;
+        self.budget.observe(heap);
+        self.budget.room(heap, self.held(g))?;
+        Ok(())
     }
     /// A layer boundary is a safe point. No submitted operation can still refer
     /// to an evicted handle after the barrier. Recheck real driver statistics.

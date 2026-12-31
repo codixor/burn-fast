@@ -1,11 +1,13 @@
 # `burn-fast`
 
-**[MiniCPM5 Vulkan for RX 580](crates/minicpm-burn/README.md)** · [Rust example](crates/minicpm-burn/examples/polaris_chat.rs) · [Measured results and verification](crates/minicpm-burn/benchmarks/rx580/README.md)
+**[MiniCPM5 Vulkan with automatic GPU selection](crates/minicpm-burn/README.md)** · [Rust example](crates/minicpm-burn/examples/vulkan_chat.rs) · [Measured results and verification](crates/minicpm-burn/benchmarks/rx580/README.md)
 
 The standalone `burn-fast-minicpm` crate runs MiniCPM5-15B-A2.5B Q4_K_M using a
-Burn 0.22.1 backend with GPU-readable RAM and a dynamic VRAM cache. Its Polaris
-feature keeps at least 10% of opening available VRAM in reserve and raises the
-floor with usable capacity. The saved four-turn RX 580 run measured 25.42
+Burn 0.22.1 backend with GPU-readable RAM and a dynamic VRAM cache. Enable `vulkan` and
+run `devices` to list hardware. Use `chat auto` for native 32/64-lane
+kernels or portable Vulkan on compatible discrete and integrated GPUs.
+The default build stays portable. Both paths keep a dynamic 10% reserve
+with no CPU inference. The saved four-turn RX 580 run measured 25.42
 decode tokens/s. No model files are bundled. The root library keeps its
 existing default features.
 

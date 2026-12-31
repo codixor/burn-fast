@@ -1,5 +1,4 @@
-//! GPU operations are Burn WGPU templates. The two HAL queries below are read-only.
-//! No raw Vulkan allocations, queues, pipelines, or device ownership live in this crate.
+//! Portable Burn WGPU templates. Vulkan HAL queries in this module are read-only.
 use crate::policy::Heap;
 use anyhow::{Context, Result, ensure};
 use ash::vk;
@@ -25,33 +24,22 @@ pub struct Device {
     thread: PhantomData<std::rc::Rc<()>>,
 }
 impl Device {
-    /// Explicit discrete Vulkan adapter and 32 hexadecimal digits. Refuse a mismatched UUID.
+    /// Explicit WGPU discrete index and 32 hexadecimal digits. Refuse a mismatched UUID.
     pub fn open(index: usize, identity: &str) -> Result<Self> {
+        Self::open_kind(index, identity, false)
+    }
+    pub(crate) fn open_kind(index: usize, identity: &str, integrated: bool) -> Result<Self> {
         let uuid = parse_uuid(identity)?;
-        ensure!(index <= WgpuDeviceKind::MAX_INDEX, "invalid discrete GPU index");
-        let device = WgpuDevice::new(WgpuDeviceKind::DiscreteGpu(index)).on(WgpuBackend::Vulkan);
+        ensure!(index <= WgpuDeviceKind::MAX_INDEX, "invalid hardware GPU index");
+        let kind = if integrated { WgpuDeviceKind::IntegratedGpu(index) } else { WgpuDeviceKind::DiscreteGpu(index) };
+        let device = WgpuDevice::new(kind).on(WgpuBackend::Vulkan);
         let options = RuntimeOptions::with_tasks_max(Some(32)).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let setup = burn_wgpu::try_init_setup::<burn_wgpu::graphics::Vulkan>(&device, options)
             .map_err(|e| anyhow::anyhow!("Vulkan setup failed: {e:?}"))?;
         let info = setup.adapter.get_info();
-        ensure!(
-            info.backend == wgpu::Backend::Vulkan && info.device_type == wgpu::DeviceType::DiscreteGpu,
-            "hardware Vulkan discrete GPU required"
-        );
-        ensure!(
-            setup.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::SHADER_F16_IN_F32),
-            "K-block unpack2x16float unavailable"
-        );
-        let limits = setup.device.limits();
-        ensure!(
-            limits.max_storage_buffers_per_shader_stage >= 6
-                && limits.max_storage_buffer_binding_size >= 32 << 20
-                && limits.max_compute_invocations_per_workgroup >= 128
-                && limits.max_compute_workgroup_size_x >= 128
-                && limits.max_compute_workgroups_per_dimension >= 32768
-                && limits.max_compute_workgroup_storage_size >= 8704,
-            "insufficient adapter limits"
-        );
+        let expected = if integrated { wgpu::DeviceType::IntegratedGpu } else { wgpu::DeviceType::DiscreteGpu };
+        ensure!(info.backend == wgpu::Backend::Vulkan && info.device_type == expected, "hardware Vulkan GPU required");
+        portable_limits(&setup.adapter, &setup.device.limits())?;
         let heap = physical(&setup.adapter, |instance, p| {
             let mut id = vk::PhysicalDeviceIDProperties::default();
             let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
@@ -60,6 +48,12 @@ impl Device {
                 instance.get_physical_device_properties2(p, &mut props);
             }
             ensure!(id.device_uuid == uuid, "selected Vulkan adapter UUID mismatch");
+            let props = unsafe { instance.get_physical_device_properties(p) };
+            crate::vulkan::hardware(
+                props.device_type,
+                props.vendor_id,
+                &props.device_name_as_c_str()?.to_string_lossy(),
+            )?;
             // SAFETY: these read-only queries use that same borrowed physical device.
             let ext = unsafe { instance.enumerate_device_extension_properties(p) }?;
             ensure!(
@@ -80,6 +74,9 @@ impl Device {
         gpu.heap()?;
         Ok(gpu)
     }
+    pub(crate) fn integrated(&self) -> bool {
+        self.adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
+    }
     pub(crate) fn heap(&self) -> Result<Heap> {
         physical(&self.adapter, |instance, p| {
             let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
@@ -88,7 +85,8 @@ impl Device {
             unsafe {
                 instance.get_physical_device_memory_properties2(p, &mut m);
             }
-            Heap::read(budget.heap_budget[self.heap], budget.heap_usage[self.heap])
+            let size = m.memory_properties.memory_heaps[self.heap].size;
+            Heap::read(budget.heap_budget[self.heap].min(size), budget.heap_usage[self.heap])
         })
     }
     pub(crate) fn barrier(&self) -> Result<()> {
@@ -121,34 +119,58 @@ impl Device {
         self.client.launch(Box::new(SourceKernel::new(k, CubeDim::new_1d(threads))), CubeCount::new_1d(groups), args);
     }
 }
+fn portable_limits(a: &wgpu::Adapter, limits: &wgpu::Limits) -> Result<()> {
+    ensure!(
+        a.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::SHADER_F16_IN_F32),
+        "K-block unpack2x16float unavailable"
+    );
+    ensure!(
+        limits.max_storage_buffers_per_shader_stage >= 6
+            && limits.max_storage_buffer_binding_size >= 32 << 20
+            && limits.max_compute_invocations_per_workgroup >= 128
+            && limits.max_compute_workgroup_size_x >= 128
+            && limits.max_compute_workgroups_per_dimension >= 32768
+            && limits.max_compute_workgroup_storage_size >= 8704,
+        "insufficient portable compute limits"
+    );
+    Ok(())
+}
+
+// WGPU uses a per-type ordinal. Resolve the Vulkan UUID, never assume that
+// the loader, WGPU and the OS agree about enumeration order.
+pub(crate) fn ordinal(uuid: &str, integrated: bool) -> Result<usize> {
+    let expected = parse_uuid(uuid)?;
+    let kind = if integrated { wgpu::DeviceType::IntegratedGpu } else { wgpu::DeviceType::DiscreteGpu };
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapters = cubecl::future::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+    let mut found = None;
+    for (ordinal, adapter) in adapters.iter().filter(|a| a.get_info().device_type == kind).enumerate() {
+        let id = physical(adapter, |instance, p| {
+            let mut id = vk::PhysicalDeviceIDProperties::default();
+            let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+            // SAFETY: instance and physical device are borrowed from the same guarded adapter.
+            unsafe {
+                instance.get_physical_device_properties2(p, &mut props);
+            }
+            Ok(id.device_uuid)
+        })?;
+        if id == expected {
+            portable_limits(adapter, &adapter.limits())?;
+            ensure!(found.replace(ordinal).is_none(), "ambiguous portable device UUID");
+        }
+    }
+    found.context("Vulkan hardware UUID unavailable in WGPU")
+}
+
 fn physical<T>(a: &wgpu::Adapter, query: impl FnOnce(&ash::Instance, vk::PhysicalDevice) -> Result<T>) -> Result<T> {
     // SAFETY: the guard is held through query. The callback only reads properties.
     let guard = unsafe { a.as_hal::<wgpu::hal::api::Vulkan>() }.context("Vulkan HAL unavailable")?;
     query(guard.shared_instance().raw_instance(), guard.raw_physical_device())
 }
-// AMD Polaris exposes a small host-visible BAR as a second local heap. Never
-// add that aperture to the budget for model storage. Reject ambiguous layouts.
-fn primary_heap(heaps: &[vk::MemoryHeap], types: &[vk::MemoryType]) -> Result<usize> {
-    let mut main = None;
-    let mut window = 0u64;
-    for (i, h) in heaps.iter().enumerate().filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)) {
-        let mut local = types
-            .iter()
-            .filter(|ty| {
-                ty.heap_index as usize == i && ty.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            })
-            .peekable();
-        ensure!(local.peek().is_some(), "local heap has no device-local type");
-        if local.any(|ty| !ty.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)) {
-            ensure!(main.replace(i).is_none(), "multiple primary local Vulkan heaps");
-        } else {
-            window = window.checked_add(h.size).context("local heap size overflow")?;
-        }
-    }
-    let index = main.context("no dedicated local Vulkan heap")?;
-    ensure!(heaps[index].size > 0 && window <= heaps[index].size / 4, "ambiguous local aperture");
-    Ok(index)
-}
+use crate::vulkan::primary_heap;
 fn parse_uuid(s: &str) -> Result<[u8; 16]> {
     ensure!(s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()), "expected 32 hexadecimal GPU UUID digits");
     let mut id = [0u8; 16];

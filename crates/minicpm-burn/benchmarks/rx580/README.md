@@ -1,6 +1,6 @@
 # MiniCPM5 RX 580 benchmark
 
-One measured four-turn conversation on Windows, recorded 2026-12-31. The
+Four-turn comparisons on Windows, recorded 2026-12-31. The
 standalone Polaris runner used a single AMD Radeon RX 580, Burn 0.22.1,
 Rust 1.100.0, a release build with thin LTO, and MiniCPM5-15B-A2.5B
 Q4_K_M in K-block BPK format. No competing memory allocation was injected.
@@ -12,10 +12,23 @@ confidence interval, cold-cache guarantee, or result for another card.
 | Portable Burn WGPU | 8.501 s | 34.210 s | 0.983 | 2/4 |
 | Earlier native runner with Strata | 16.419 s | 17.374 s | 25.355 | reference |
 | Standalone Burn Polaris | 8.323 s | 9.425 s | **25.423** | **4/4** |
+| Combined `vulkan` build on RX 580 | 10.726 s | 11.753 s | **25.241** | **4/4** |
 
-The older runs are historical comparisons. WGPU generated 111 steps and different text. The native runner and Polaris generated 85 steps each. Only the standalone run has a
-[recheckable record](record.json) here. The 0.07 tokens/s difference between
-the two fastest runs is too small to establish a reliable speed advantage.
+The combined release was pinned to the same second physical RX 580 by index
+and UUID. Profile detection chose the native wave64 settings. All 21 original
+shader modules matched the old release byte for byte. The 85 steps took
+3.3674723 s. The driver and allocator checks reported the same opening floor,
+minimum margin and 927 samples as the original native run, with zero sampled
+breaches. No external pressure was applied. Ready time increased by 2.403 s
+in this comparison. One observation per build cannot isolate the cause or
+establish the significance of the 0.7% throughput difference.
+
+The [original Polaris record](record.json) and [combined build record](vulkan-rx580.json)
+are checked by the same verifier. All per-turn numbers below describe the
+original Polaris record. The older WGPU and Strata figures are historical.
+WGPU generated 111 steps and different text. No other GPU architecture was
+benchmarked here. The hardware run measured profile detection on a pinned
+card. Automatic ranking is covered separately by adapter tests.
 
 | Turn | Language | New prompt tokens | Prefill (s) | Decode steps | Decode (s) |
 |---|---|---:|---:|---:|---:|
@@ -65,7 +78,7 @@ not present in the record.
 
 ## Reproduce on hardware
 
-[Build with only Polaris](../../README.md#rx-580-fast-path). Close unrelated GPU
+[Build the combined Vulkan runtime](../../README.md#automatic-vulkan-selection) or the native-only `polaris` feature. Close unrelated GPU
 loads, verify the adapter and supply your own matching BPK. The command below
 performs actual GPU inference. Use an absolute executable path and substitute
 the verified Vulkan index and UUID. Hardware selection has no implicit default.
@@ -84,6 +97,7 @@ The previous binaries and model are excluded from this repository.
 |---|---|
 | BPK, 9,115,666,688 bytes | `0e26a377746201374fb4be9c3d8c2824159357722762931f2a9d2c02cf8d71d2` |
 | Original measured Windows executable | `84d54db8ec4badb6c9fe4855238a670c95ec789d84b2184e5792a24632e9d9c5` |
+| Combined Vulkan Windows executable | `f319ef741d3eab8c705acb0cdb48b49998ca48bccc0ee4850d2712757a510677` |
 | Four prompts normalized to LF | `fc44eebbbaa3b578499567b97d7d50c96673e21eeaa8babe44f7c61e75e6d621` |
 | Native reference transcript | `f223b30f6d01bdceeb0c70b2b1c02f2802184a0517290ed25ada6f98630b7ee1` |
 

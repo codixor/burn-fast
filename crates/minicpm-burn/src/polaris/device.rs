@@ -128,7 +128,7 @@ impl PartialEq for Card {
 }
 impl Debug for Card {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Rx580Vulkan({})", self.1)
+        write!(f, "MiniCpmVulkan({})", self.1)
     }
 }
 impl fmt::Display for Card {
@@ -136,6 +136,7 @@ impl fmt::Display for Card {
         Debug::fmt(self, f)
     }
 }
+// 580 is the existing Burn device namespace, independent of vendor or GPU model.
 impl Device for Card {
     fn to_id(&self) -> DeviceId {
         DeviceId::new(580, self.1)

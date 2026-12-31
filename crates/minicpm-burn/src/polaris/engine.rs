@@ -2,7 +2,7 @@
 //! No tensor evaluation on the host. Host-visible banks are immutable GPU inputs.
 use super::device::Sample;
 use anyhow::{Context, Result, bail, ensure};
-use ash::{Entry, vk};
+use ash::vk;
 use std::{
     collections::HashMap,
     io::Cursor,
@@ -92,15 +92,8 @@ pub struct Monitor {
     pub min_margin: i128,
     pub below_reserve: u64,
 }
-struct Instance {
-    api: ash::Instance,
-    _entry: Entry,
-}
-impl Drop for Instance {
-    fn drop(&mut self) {
-        unsafe { self.api.destroy_instance(None) }
-    }
-}
+use super::plan::Plan;
+use crate::vulkan::Instance;
 struct Core {
     inst: Instance,
     dev: ash::Device,
@@ -108,6 +101,7 @@ struct Core {
     mem: vk::PhysicalDeviceMemoryProperties,
     heap: usize,
     families: [u32; 2],
+    plan: Plan,
     max_alloc: u64,
     max_count: u32,
     active: std::sync::atomic::AtomicU32,
@@ -121,60 +115,17 @@ impl Core {
     fn open(index: usize, uuid: &str) -> Result<Arc<Self>> {
         // Perform all identity/capability checks before creating a logical device.
         unsafe {
-            let entry = Entry::load()?;
-            let app = vk::ApplicationInfo::default().application_name(c"Burn MiniCPM").api_version(vk::API_VERSION_1_3);
-            let inst = Instance {
-                api: entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)?,
-                _entry: entry,
-            };
+            let inst = Instance::open()?;
             let api = &inst.api;
             let pd = *api.enumerate_physical_devices()?.get(index).context("missing Vulkan adapter")?;
-            let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
-            let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut p11);
-            api.get_physical_device_properties2(pd, &mut props);
-            let p = props.properties;
-            let id = p11.device_uuid.iter().map(|x| format!("{x:02x}")).collect::<String>();
-            let name = p.device_name_as_c_str()?.to_string_lossy();
-            ensure!(
-                id == uuid
-                    && p.vendor_id == 0x1002
-                    && name.contains("RX 580")
-                    && p.device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
-                "Vulkan {index}: {name} ({id}), expected {uuid}"
-            );
-            ensure!(
-                p.api_version >= vk::API_VERSION_1_3
-                    && p11.subgroup_size == 64
-                    && p.limits.max_push_constants_size >= 128
-                    && p.limits.max_compute_shared_memory_size >= 32768
-                    && p.limits.max_compute_work_group_invocations >= 256
-                    && p.limits.max_compute_work_group_size[0] >= 256,
-                "incompatible Polaris limits"
-            );
-            ensure!(
-                api.enumerate_device_extension_properties(pd)?
-                    .iter()
-                    .any(|x| x.extension_name_as_c_str().ok() == Some(ash::ext::memory_budget::NAME)),
-                "live VK_EXT_memory_budget required"
-            );
-            let q = api.get_physical_device_queue_family_properties(pd);
-            let main = q
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
-                .min_by_key(|(_, f)| f.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-                .map(|(i, _)| i as u32)
-                .context("compute queue")?;
-            let copy = q
-                .iter()
-                .position(|f| {
-                    f.queue_flags.contains(vk::QueueFlags::TRANSFER)
-                        && !f.queue_flags.intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS)
-                })
-                .context("dedicated transfer queue required")? as u32;
-            let families = [main, copy];
+            let (card, mem, heap) = crate::vulkan::probe(api, pd, index)?;
+            ensure!(card.uuid == uuid, "selected Vulkan device changed, aborting");
+            let p = api.get_physical_device_properties(pd);
+            let plan = Plan::inspect(api, pd, &p, &mem, heap)?;
+            let families = plan.families;
             let qs =
                 families.map(|i| vk::DeviceQueueCreateInfo::default().queue_family_index(i).queue_priorities(&[1.]));
+            let count = if families[0] == families[1] { 1 } else { 2 };
             let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
                 .shader_int8(true)
@@ -182,24 +133,25 @@ impl Core {
                 .buffer_device_address(true)
                 .vulkan_memory_model(true)
                 .vulkan_memory_model_device_scope(true);
-            let mut f13 = vk::PhysicalDeviceVulkan13Features::default().shader_integer_dot_product(true);
-            let base = vk::PhysicalDeviceFeatures::default().shader_int16(true).shader_int64(true).shader_float64(true);
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+                .shader_integer_dot_product(true)
+                .maintenance4(true)
+                .subgroup_size_control(plan.force_wave);
+            let base =
+                vk::PhysicalDeviceFeatures::default().shader_int16(true).shader_int64(true).shader_float64(plan.fp64);
             let extensions = [ash::ext::memory_budget::NAME.as_ptr()];
             let info = vk::DeviceCreateInfo::default()
-                .queue_create_infos(&qs)
+                .queue_create_infos(&qs[..count])
                 .enabled_extension_names(&extensions)
                 .enabled_features(&base)
                 .push_next(&mut f11)
                 .push_next(&mut f12)
                 .push_next(&mut f13);
-            let mem = api.get_physical_device_memory_properties(pd);
-            let heap = (0..mem.memory_heap_count as usize)
-                .filter(|&i| mem.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-                .max_by_key(|&i| mem.memory_heaps[i].size)
-                .context("dedicated heap")?;
-            ensure!(mem.memory_heaps[heap].size > 256 << 20, "no discrete VRAM heap");
             let dev = api.create_device(pd, &info, None)?;
-            eprintln!("Burn Vulkan on {name} ({id}) index={index} heap={heap} queues={families:?} wave64");
+            eprintln!(
+                "Burn Vulkan on {} index={index} heap={heap} queues={families:?} wave{} fp64={}",
+                card.name, plan.wave, plan.fp64
+            );
             Ok(Arc::new(Self {
                 inst,
                 dev,
@@ -207,7 +159,8 @@ impl Core {
                 mem,
                 heap,
                 families,
-                max_alloc: p11.max_memory_allocation_size,
+                plan,
+                max_alloc: plan.max_alloc,
                 max_count: p.limits.max_memory_allocation_count,
                 active: 0.into(),
             }))
@@ -238,11 +191,12 @@ impl Core {
             | vk::BufferUsageFlags::TRANSFER_DST
             | vk::BufferUsageFlags::INDIRECT_BUFFER
             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-        let desc = vk::BufferCreateInfo::default()
-            .size(bytes as u64)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::CONCURRENT)
-            .queue_family_indices(&self.families);
+        let desc = vk::BufferCreateInfo::default().size(bytes as u64).usage(usage);
+        let desc = if self.families[0] == self.families[1] {
+            desc.sharing_mode(vk::SharingMode::EXCLUSIVE)
+        } else {
+            desc.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.families)
+        };
         // The allocation guard owns all partially constructed handles on every early return.
         unsafe {
             let buf = self.dev.create_buffer(&desc, None)?;
@@ -252,19 +206,22 @@ impl Core {
             ensure!(req.size <= self.max_alloc, "driver allocation too large");
             let kind = (0..self.mem.memory_type_count)
                 .filter(|i| req.memory_type_bits & (1 << i) != 0)
-                .find(|&i| {
+                .filter(|&i| {
                     let t = self.mem.memory_types[i as usize];
                     let flags = t.property_flags;
+                    if flags.intersects(Mem::PROTECTED | Mem::LAZILY_ALLOCATED) {
+                        return false;
+                    }
                     if host {
                         !self.mem.memory_heaps[t.heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
                             && !flags.contains(Mem::DEVICE_LOCAL)
                             && flags.contains(Mem::HOST_VISIBLE | Mem::HOST_COHERENT)
                     } else {
-                        t.heap_index as usize == self.heap
-                            && flags.contains(Mem::DEVICE_LOCAL)
-                            && !flags.contains(Mem::HOST_VISIBLE)
+                        t.heap_index as usize == self.heap && flags.contains(Mem::DEVICE_LOCAL)
                     }
                 })
+                // Prefer unmapped VRAM as before, but allow a fully visible ReBAR heap.
+                .min_by_key(|&i| self.mem.memory_types[i as usize].property_flags.contains(Mem::HOST_VISIBLE))
                 .context("no matching dedicated or coherent non-local heap")?;
             if let Some(limit) = limit {
                 if !limit.permits(self.budget()?, req.size as usize) {
@@ -806,10 +763,10 @@ fn constants(args: &[&dyn Arg]) -> Result<Vec<u8>> {
 impl Vk {
     fn build_pipeline(&self, name: &'static str, spec: &[u32]) -> Result<vk::Pipeline> {
         ensure!(spec.len() <= 12, "reserved specialization slot");
-        let words = ash::util::read_spv(&mut Cursor::new(bytecode(name).context("missing shader")?))?;
+        let words =
+            ash::util::read_spv(&mut Cursor::new(bytecode(name, self.core.plan.fp64).context("missing shader")?))?;
         let mut data = spec.to_vec();
-        // AMD reciprocal precision, wave64, fp16 key/value storage, ordered reduction.
-        data.extend([1, 1, 0, 0, 0]);
+        data.extend(self.core.plan.spec());
         let entries = (0..spec.len() as u32)
             .chain(13..=17)
             .enumerate()
@@ -820,11 +777,16 @@ impl Vk {
         let d = &self.core.dev;
         unsafe {
             let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
+            let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(self.core.plan.wave);
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
                 .module(module)
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .name(c"main")
                 .specialization_info(&si);
+            if self.core.plan.force_wave {
+                stage = stage.push_next(&mut subgroup);
+            }
             let result = d.create_compute_pipelines(
                 vk::PipelineCache::null(),
                 &[vk::ComputePipelineCreateInfo::default().layout(layout).stage(stage)],

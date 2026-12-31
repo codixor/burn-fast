@@ -1,5 +1,5 @@
 #![cfg_attr(feature = "gpu", doc = include_str!("../README.md"))]
-//! MiniCPM5 15B-A2.5B for Burn Vulkan (polaris) and WGPU (gpu). No implicit device, model download or CPU runtime.
+//! MiniCPM5 15B-A2.5B for Burn Vulkan. Enable the `vulkan` feature for automatic native and WGPU selection.
 mod format;
 mod text;
 pub use format::{Checkpoint, Details};
@@ -23,3 +23,6 @@ pub use model::{Model, Options, Stats};
 
 #[cfg(feature = "polaris")]
 pub mod polaris;
+
+#[cfg(any(feature = "gpu", feature = "polaris"))]
+pub mod vulkan;

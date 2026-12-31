@@ -60,6 +60,23 @@ in a supervised worker.
 
 Uses RustingStrata by Vasyl Trefilov. See [licensing](../crates/minicpm-burn/NOTICE.md).
 
+## Automatic GPU selection
+
+The [MiniCPM5 selector](../crates/minicpm-burn/src/vulkan.rs) ranks eligible
+devices using the local heap budget after subtracting the opening reserve.
+A 64-bit application must keep the user-supplied cache ceiling separate from
+the driver's available bytes. Both implementations retain the opening 10%
+floor and raise it with capacity. A smaller later budget never lowers that
+opening floor. A mapped BAR is never added to a dedicated heap.
+
+The native path charges padded allocation sizes. The portable path uses
+the larger of its fixed plus replica estimate and the WGPU allocator's
+reserved bytes. It checks the driver again at layer boundaries and shutdown.
+On integrated devices startup also budgets for RAM-backed weights and
+disables long-lived copies of those experts. A missing budget, ambiguous
+heap or unsupported hardware causes an error. Sampling provides no protection
+against an external allocation that arrives between samples.
+
 ## Local validation
 
     cargo test -p burn-fast-residency

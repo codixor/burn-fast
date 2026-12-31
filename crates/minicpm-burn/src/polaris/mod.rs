@@ -1,7 +1,8 @@
-//! Burn 0.22 on discrete wave64 Vulkan. The session owns one chat and its GPU cache.
+//! Burn 0.22 on discrete wave32 / wave64 Vulkan. The session owns one chat and its GPU cache.
 mod device;
 mod engine;
 mod memory;
+pub(crate) mod plan;
 mod residency;
 mod transformer;
 use crate::{Chat, Checkpoint};

@@ -3,7 +3,7 @@ name = "burn-fast-minicpm"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-description = "MiniCPM5 on Burn WGPU or Vulkan with bounded expert residency. Uses RustingStrata by Vasyl Trefilov."
+description = "MiniCPM5 on automatically selected Vulkan GPUs with bounded expert residency. Uses RustingStrata by Vasyl Trefilov."
 repository = "https://github.com/codixor/burn-fast"
 license-file = "NOTICE.md"
 readme = "README.md"
@@ -32,12 +32,18 @@ windows-sys = { version = "0.61.2", optional = true, features = ["Win32_System_S
 
 [features]
 default = ["gpu"]
+# Bundle both GPU implementations for automatic profile selection.
+vulkan = ["polaris", "gpu"]
 polaris = ["dep:burn-fast-residency","dep:burn-std","dep:burn-backend","dep:ash","ash/loaded","ash/std","ash/debug","dep:bytemuck","dep:sysinfo","dep:windows-sys"]
-gpu = ["dep:burn-fast-residency", "dep:burn-std", "dep:burn-backend", "dep:burn-wgpu", "dep:cubecl", "dep:ash", "dep:bytemuck", "dep:sysinfo", "dep:windows-sys"]
+gpu = ["dep:burn-fast-residency", "dep:burn-std", "dep:burn-backend", "dep:burn-wgpu", "dep:cubecl", "dep:ash", "ash/loaded", "ash/std", "ash/debug", "dep:bytemuck", "dep:sysinfo", "dep:windows-sys"]
 
 [[example]]
 name = "polaris_chat"
 required-features = ["polaris"]
+
+[[example]]
+name = "vulkan_chat"
+required-features = ["vulkan"]
 
 [dev-dependencies]
 naga = { version = "=30.0.2", features = ["wgsl-in"] }

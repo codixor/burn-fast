@@ -30,7 +30,7 @@ impl Vk {
         scale: f32,
         out_q: u64,
     ) -> Result<()> {
-        let ts = (theta as f64).powf(-2.0 / 128.);
+        let ts = self.core.plan.theta((theta as f64).powf(-2.0 / 128.));
         self.run("burn_rope_kv", &[], [34, 1, 1], &[&q, &k, &v, &kc, &vc, &step, &ts])?;
         let pz = (32 * ATT_SPLITS * 130) as u32;
         self.run(
@@ -356,7 +356,7 @@ impl Vk {
         base: f32,
     ) -> Result<()> {
         ensure!(n == 128 && stride == n && heads.is_multiple_of(per), "rotary shape");
-        let ts = (base as f64).powf(-2.0 / 128.);
+        let ts = self.core.plan.theta((base as f64).powf(-2.0 / 128.));
         self.run(
             "rope_neox",
             &[],

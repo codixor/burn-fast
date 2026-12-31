@@ -4,80 +4,112 @@ A Rust library and command-line chat runner for **MiniCPM5-15B-A2.5B** in the
 `minicpm5_moe/kblocks-v1` Burnpack format. The checkpoint supplies the BPE
 vocabulary, merge rules, model settings and packed Q4_K / Q6_K weights.
 
-[Benchmark and replay instructions](benchmarks/rx580/README.md) · [BPK schema](../../docs/MINICPM-PACK.md) · [Memory policy](../../docs/GPU-RESIDENCY.md) · [Example](examples/polaris_chat.rs)
+[Benchmark and replay instructions](benchmarks/rx580/README.md) · [BPK schema](../../docs/MINICPM-PACK.md) · [Memory policy](../../docs/GPU-RESIDENCY.md) · [Example](examples/vulkan_chat.rs)
 
-## RX 580 fast path
+## Automatic Vulkan selection
 
-Use this path for the measured implementation. Run the commands below in
-`crates/minicpm-burn` after cloning `https://github.com/codixor/burn-fast.git`.
-Use a 64-bit little-endian host. The verified local toolchain used Windows,
-Rust 1.100.0 and the Vulkan SDK 1.4.363.1. Use a recent compiler that supports
-`GL_EXT_integer_dot_product`. The `GLSLC` environment variable can override
-the compiler path. `spirv-val` must be on PATH. No Vulkan device is needed to
-compile, test the CPU-side contracts or inspect checkpoint metadata.
-
-The `polaris` feature implements a private Burn 0.22.1 backend. It uses ash to
-submit Vulkan compute commands. The build compiles and validates
-21 kernels from source. The resulting executable needs a compatible Vulkan
-driver and BPK. A separate Strata checkout, library, subprocess or service
-is unnecessary.
+Run the commands from `crates/minicpm-burn` in a checkout of
+`https://github.com/codixor/burn-fast.git`. Use a 64-bit little-endian host.
+The combined `vulkan` feature includes native Vulkan compute and portable
+Burn WGPU on Vulkan. The original default feature stays `gpu` (portable).
+The native implementation uses ash and a private Burn 0.22.1 backend. It
+compiles and validates two variants of 21 kernels. The verified build used
+Rust 1.100.0, Windows and Vulkan SDK 1.4.363.1. Put `glslc` with
+`GL_EXT_integer_dot_product` support and `spirv-val` on PATH. `GLSLC`
+can override the compiler path. Compilation and unit tests need no GPU.
 
 ```sh
-cargo test --locked --no-default-features --features polaris -j 2
-cargo clippy --locked --no-default-features --features polaris --all-targets -- -D warnings
-cargo build --release --locked --no-default-features --features polaris -j 2
-# Replace INDEX and UUID with the explicit Vulkan enumeration index and matching 32 hex digits.
+cargo test --locked --no-default-features --features vulkan -j 2
+cargo clippy --locked --no-default-features --features vulkan --all-targets -- -D warnings
+cargo build --release --locked --no-default-features --features vulkan -j 2
+# Enumerate only. No model or compute dispatch.
+target/release/burn-fast-minicpm devices
+# Select a compatible GPU and its kernels from the live inventory.
+target/release/burn-fast-minicpm /path/model.bpk chat auto
+# Optional cache ceiling in MiB. The 10% floor takes precedence.
+target/release/burn-fast-minicpm /path/model.bpk chat auto 5400
+# Or require the exact index and 32-digit hexadecimal UUID printed by devices.
 target/release/burn-fast-minicpm /path/model.bpk chat INDEX UUID 5400
 ```
 
-The commands assume Cargo's default target directory. On Windows the binary
-has an `.exe` suffix. Check `vulkaninfo --summary` under the same driver
-environment and remove hyphens from the hardware UUID. Verify both identifiers
-before launching. The measured adapter was the second card on one machine.
-Indices can change with driver configuration. Never assume a display number
-identifies a Vulkan device.
+The commands assume Cargo's default target directory. Windows adds `.exe`.
+An unqualified `chat` fails. Use an explicit pin on a workstation where
+one specific GPU must remain idle. Device order can change with the loader,
+driver or active ICDs. A pin must match both identifiers. There is no CPU
+inference, migration after opening a session, or retry on a second card
+after a load or execution failure.
 
-Use a verified AMD ICD and a discrete RX 580 with a 64-lane subgroup, Vulkan
-1.3, a dedicated transfer queue, working memory budgets and GPU-addressable
-coherent system RAM. The adapter index is zero-based within the Vulkan ICD.
-The final argument is the maximum optional replica cache size in MiB. It is
-required for Polaris and does not override the live budget. No CPU fallback
-or alternate device is selected. Enter one question per line. Use `/clear`
-for a new conversation or `/exit` to drain transfers and verify the route count.
-The session permits 2,048 context tokens including room for 128 greedy output
-tokens. It returns a complete reply per turn.
+### What the selector checks
+
+`devices` lists candidates in priority order and reports exclusions. The
+index stays the raw Vulkan enumeration index. Memory numbers are bytes.
+Subgroup, FP64 and dedicated transfer fields describe the chosen kernel
+configuration. All paths require a physical integrated or discrete GPU, a
+Vulkan 1.1 or newer driver and loader, a compute queue, a unique nonzero
+UUID, `VK_EXT_memory_budget` and an identifiable local heap. Software,
+virtual and CPU devices are excluded. The loader ignores a small mapped
+aperture when a main local heap is present. It never sums duplicate views of
+VRAM. A single fully mapped local heap is supported.
+
+| Profile | Selection and execution |
+|---|---|
+| `Rx580` | AMD RX 580, 64 lanes and FP64. Retains the original precise reciprocal, two logical warps, packed projections, FP16 KV and graph replay. |
+| `Native32` / `Native64` | Discrete Vulkan 1.3 hardware with the required shader features, separate coherent host memory, buffer addresses, 256-thread groups and 32 KiB shared memory. Fixed subgroup width or explicit per-pipeline size control is required. Uses paired FP32 rotary constants if FP64 is unavailable. |
+| `Portable` | Burn WGPU/CubeCL WGSL on Vulkan for supported integrated GPUs or incompatible native profiles. Requires half unpacking, six storage buffers, 32 MiB bindings, 128 threads and at least 8,704 bytes shared memory. |
+
+The [native capability checks](src/polaris/plan.rs) cover integer and storage
+widths, dot products, subgroup operations, Vulkan memory model, maintenance4
+and maximum allocation sizes. Compute and copy share one queue if a dedicated
+transfer queue is unavailable. The native selector uses capabilities across
+vendors. The RX 580 name only identifies its tuned profile.
+
+Session startup checks the checkpoint's largest bank, fixed allocations and
+workspace before choosing an eligible GPU. It prefers native compute, then
+discrete portable compute, then integrated portable compute. Within a class
+it prefers the most usable live memory, then the lowest loader index. The
+portable path resolves WGPU's per-type ordinal by UUID and checks device
+limits again. The actual device identity and live budget are verified before
+loading weights. Driver limits, available RAM and actual allocation sizes
+can still prevent startup. Availability in `devices` is a preliminary check.
+
+Enter one question per line. Use `/clear` for a new conversation or `/exit`
+to drain transfers. The 2,048-token context includes room for 128 greedy
+output tokens. The optional cache cap only limits retained expert copies.
+Omit it in automatic mode for dynamic sizing or set it to zero to disable
+retention. CPU work covers tokenization, I/O and scheduling.
 
 ### Reuse from another Rust project
 
 ```toml
 [dependencies]
-burn-fast-minicpm = { git = "https://github.com/codixor/burn-fast.git", branch = "main", default-features = false, features = ["polaris"] }
+burn-fast-minicpm = { git = "https://github.com/codixor/burn-fast.git", branch = "main", default-features = false, features = ["vulkan"] }
 ```
 
 For reproducible deployments replace `branch = "main"` with `rev = "<reviewed commit>"`
-and commit your application's lockfile. For a local checkout, use
-`path = "../burn-fast/crates/minicpm-burn"` in place of `git` and `branch`.
-Keep all three crates together. The default `gpu` feature enables the portable
-WGPU backend. Disable defaults to keep WGPU out of a Polaris-only binary.
+and commit the application lockfile. A local path dependency should point to
+`crates/minicpm-burn`. Keep its sibling crates. See the [automatic Rust
+example](examples/vulkan_chat.rs) and [native pinned example](examples/polaris_chat.rs).
 
-See [the complete Rust example](examples/polaris_chat.rs). The public interface
-is a model-specific inference session. The underlying private Burn backend
-implements the operations needed by this graph. Arbitrary Burn models and
-training are outside its scope.
+1. Call `vulkan::adapters()?` to show candidates without loading weights.
+2. Open a trusted, immutable BPK with `Checkpoint::open(path)?`. Use
+   `vulkan::Session::auto(checkpoint, usize::MAX)?` or
+   `vulkan::Session::pinned(checkpoint, index, uuid, cap_bytes)?`. The Rust
+   API takes bytes. The CLI takes MiB. `adapter()` identifies the chosen path.
+3. Use `reply(question)` on the owning thread. Common-prefix KV reuse is
+   automatic. `snapshot()` reports timings and budget counters. `clear()`
+   resets chat history while retaining the model.
+4. Call `finish()` on a healthy session. Discard a failed session.
+   Unrecoverable native fence failure terminates the process. Use process
+   isolation where this matters.
 
-1. Open `Checkpoint::open(path)` on a trusted, immutable BPK. This validates
-   its tensors, embedded tokenizer and profile before initializing the device.
-2. Call `polaris::Session::open(checkpoint, index, uuid, cap_bytes)`. The Rust
-   API takes bytes. The CLI takes MiB. Use one session on its owning thread.
-3. Call `reply(question)` with each new question. History and common-prefix KV
-   reuse are automatic. `snapshot()` returns the most recent timing and the
-   cumulative budget counters. `clear()` resets the conversation while retaining
-   the model. If the context limit is reached, clear it before trying again.
-4. Call `finish()` on a healthy session to synchronize transfers, verify routes
-   and check the reserve. Discard a failed GPU session. An unrecoverable fence
-   failure terminates the process. Use process isolation where that matters.
+The public API covers MiniCPM5 inference. Other model graphs and training
+are outside its scope. For native-only builds use `--no-default-features
+--features polaris`. For portable-only builds use the default `gpu`
+feature, which needs no Vulkan shader compiler.
 
-### Execution and memory
+## RX 580 fast path
+
+### Native execution and memory
 
 The backend batches up to 64 prompt tokens, keeps KV in FP16, routes experts
 on the GPU, fuses K-block projections and reductions, and replays one graph
@@ -97,7 +129,7 @@ for the exact floor and controller thresholds.
 | Symptom | Check |
 |---|---|
 | Missing shader extension or failed SPIR-V validation | Verify `glslc --version` and `spirv-val --version`. Rebuild after changing the SDK. |
-| No matching card or dedicated transfer queue | Verify the AMD ICD, RX 580 name, UUID, Vulkan index, wave64 and device features. Selection fails closed. |
+| No eligible device | Check `devices`, the active ICD, memory budgets, UUID and live headroom. Build with `vulkan` for both compute paths. |
 | Error opening the checkpoint | Verify the [schema](../../docs/MINICPM-PACK.md), model digest and unrotated K-block layout. |
 | Host memory or commit check fails | Free sufficient RAM and Windows commit for packed weights plus 6 GiB. The replica cap controls VRAM only. |
 | VRAM budget or allocation fails | End the session and free GPU memory. Lower the replica cap for the next run. Keep budget checks enabled. |
@@ -115,8 +147,8 @@ applied. This is a short benchmark on one machine.
 
 The following sections describe the original default `gpu` feature. Its
 saved run produced 0.983 tokens/s and two matching replies on the same
-four prompts. If both features are enabled, `chat` uses Polaris and
-`wgpu-chat` selects WGPU explicitly.
+four prompts. With either build, `chat auto` enables hardware selection.
+Use `wgpu-chat` for the original explicit WGPU interface.
 
 ## Build and inspect
 
@@ -177,11 +209,12 @@ evictions, reused tokens and the last sampled VRAM floor.
 
 ## GPU execution
 
-The chat command requires an explicit, zero-based **discrete Vulkan adapter
+The `wgpu-chat` command (also `chat INDEX UUID [CACHE_MiB]` in the default
+portable-only build) requires an explicit, zero-based **discrete Vulkan adapter
 index** and its **32-digit hexadecimal device UUID** without hyphens. For
 example, get the UUID from the device properties in `vulkaninfo --summary`.
 The index follows WGPU enumeration and can differ from OS display numbering.
-The adapter needs one unambiguous dedicated heap and working `VK_EXT_memory_budget`,
+The adapter needs one unambiguous local heap and working `VK_EXT_memory_budget`,
 packed half-to-float conversion and the compute limits checked by **Device**.
 A small host-visible local BAR is excluded from the main VRAM budget.
 A device mismatch aborts before the weights are uploaded. Restart the process
@@ -190,7 +223,7 @@ after a failed device initialization.
 ```sh
 cargo build --release --locked -j 2
 # Replace INDEX and UUID with verified hardware values. This command runs inference.
-target/release/burn-fast-minicpm /path/model.bpk chat INDEX UUID 512
+target/release/burn-fast-minicpm /path/model.bpk wgpu-chat INDEX UUID 512
 ```
 
 Type a question per line, `/clear` to reset chat or `/exit` to close.
@@ -223,6 +256,10 @@ activations and KV storage. Prior speed figures do not apply.
   allocator reservations and checks driver estimates at layer boundaries.
   Shrinking waits for GPU work, releases entries and rechecks memory.
   Growth requires stable samples after a cooldown.
+- Automatic mode includes integrated GPUs. For shared memory, startup
+  checks host banks plus fixed GPU allocations and workspace against both
+  budgets. The portable runtime disables persistent expert replicas on these
+  GPUs. Live checks and the 10% floor continue during generation.
 - The budget is a sampled policy. It cannot reserve memory against other
   processes or guarantee safety during a sudden external allocation. A failed
   forward invalidates the session. Stop on device errors. Never stress test a
