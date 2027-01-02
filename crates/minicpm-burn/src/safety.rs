@@ -7,8 +7,10 @@ mod windows;
 pub(crate) const GIB: u64 = 1 << 30;
 pub(crate) const RUN_FLOOR: u64 = 5 * GIB;
 const START_FLOOR: u64 = 6 * GIB;
+#[cfg(any(test, feature = "gpu", feature = "polaris"))]
 const RX580_MAX: u64 = 3072 << 20;
 
+#[cfg(any(test, feature = "gpu", feature = "polaris"))]
 pub(crate) fn is_rx580(vendor: u32, name: &str) -> bool {
     if vendor != 0x1002 {
         return false;
@@ -18,6 +20,7 @@ pub(crate) fn is_rx580(vendor: u32, name: &str) -> bool {
     normalized.contains("RX580")
 }
 
+#[cfg(any(test, feature = "gpu", feature = "polaris"))]
 pub(crate) fn cache_limit(requested: u64, rx580: bool) -> u64 {
     if rx580 { requested.min(RX580_MAX) } else { requested }
 }

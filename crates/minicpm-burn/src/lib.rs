@@ -1,7 +1,7 @@
 #![cfg_attr(feature = "gpu", doc = include_str!("../README.md"))]
 //! MiniCPM5 15B-A2.5B for Burn Vulkan. Enable the `vulkan` feature for automatic native and WGPU selection.
 mod format;
-#[cfg(any(feature = "gpu", feature = "polaris"))]
+#[cfg(any(feature = "gpu", feature = "polaris", feature = "cuda"))]
 mod safety;
 mod text;
 pub use format::{Checkpoint, Details};
@@ -28,3 +28,6 @@ pub mod polaris;
 
 #[cfg(any(feature = "gpu", feature = "polaris"))]
 pub mod vulkan;
+
+#[cfg(feature = "cuda")]
+pub mod cuda;

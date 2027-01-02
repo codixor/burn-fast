@@ -5,6 +5,18 @@ The portable and native paths share host admission. The native path also account
 for coherent mapped allocations separately from local VRAM. The historical
 benchmarks predate these changes.
 
+## Opt-in CUDA
+
+The [CUDA runner](benchmarks/cuda/README.md#residency-and-safety) uses the same
+protected checkpoint and host admission as Vulkan. It samples both CUDA and
+NVML on the UUID-pinned device. For each allocation, the lower of current free
+bytes and the opening allowance minus committed bytes must cover the request,
+10% of total VRAM rounded up, and 128 MiB of extra headroom. Only expert banks
+can spill to registered RAM. The upload buffer is reused only after stream
+synchronization. Placement stays fixed during a session. Unsafe readings
+stop the session, and a failed turn requires discarding it. No polling
+scheme can prevent other processes from allocating between samples.
+
 ## Before a session
 
 Use `Checkpoint::open_protected` in applications. The host-only CLI command

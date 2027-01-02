@@ -1,6 +1,29 @@
 // Native Vulkan shader build. No network access, opaque prebuilt modules or adjacent repositories.
 use std::{env, fs, path::PathBuf, process::Command};
+// Optional target-specific PTX. No driver context or target GPU is needed
+// at build time. A different GPU still uses the normal runtime compiler.
+#[cfg(feature = "cuda")]
+fn cuda_image() {
+    use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
+    println!("cargo:rerun-if-env-changed=BURN_FAST_CUDA_ARCH");
+    println!("cargo:rerun-if-changed=src/cuda/kernels.cu");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("minicpm.ptx");
+    let Ok(arch) = env::var("BURN_FAST_CUDA_ARCH") else {
+        fs::write(out, "").unwrap();
+        return;
+    };
+    assert!((2..=3).contains(&arch.len()) && arch.bytes().all(|b| b.is_ascii_digit()), "expected e.g. 120");
+    let options = vec![format!("--gpu-architecture=compute_{arch}"), "--std=c++17".into()];
+    let image =
+        compile_ptx_with_opts(include_str!("src/cuda/kernels.cu"), CompileOptions { options, ..Default::default() })
+            .expect("cannot compile the requested CUDA target");
+    fs::write(out, image.to_src()).unwrap();
+    println!("cargo:rustc-env=BURN_FAST_PTX_ARCH={arch}");
+}
+
 fn main() {
+    #[cfg(feature = "cuda")]
+    cuda_image();
     println!("cargo:rerun-if-changed=src/polaris/shaders");
     println!("cargo:rerun-if-env-changed=GLSLC");
     if env::var_os("CARGO_FEATURE_POLARIS").is_none() {

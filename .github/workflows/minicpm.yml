@@ -38,6 +38,23 @@ jobs:
         run: |
           python3 benchmark.py verify
           python3 -m unittest -v test_benchmark
+      - name: Check opt-in CUDA and verify the recorded RTX 5080 runs without a GPU
+        working-directory: crates/minicpm-burn
+        run: |
+          python3 -B benchmarks/cuda/test_trace.py -v
+          cargo test --locked --no-default-features --features cuda --lib
+          cargo clippy --locked --no-default-features --features cuda --all-targets -- -D warnings
+          cargo check --locked --features cuda --bin burn-fast-minicpm
+          cargo tree --locked --edges normal,build --prefix none > "$RUNNER_TEMP/default-gpu.txt"
+          if grep -E '^(cudarc|nvml-wrapper|nvml-wrapper-sys) ' "$RUNNER_TEMP/default-gpu.txt"; then
+            echo "The default build unexpectedly requires CUDA or NVML."
+            exit 1
+          fi
+          cargo tree --locked --no-default-features --features cuda --edges normal,build --prefix none > "$RUNNER_TEMP/cuda.txt"
+          if grep -Ei '^(burn-(cpu|ndarray|wgpu|candle|tch)|rusting[-_]?strata) ' "$RUNNER_TEMP/cuda.txt"; then
+            echo "Unexpected CPU, Vulkan or RustingStrata backend in CUDA-only build."
+            exit 1
+          fi
       - name: Install the shader compiler and validator
         run: |
           "$CONDA/bin/conda" create -q -y --override-channels -c conda-forge \

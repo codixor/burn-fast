@@ -6,6 +6,26 @@ vocabulary, merge rules, model settings and packed Q4_K / Q6_K weights.
 
 [Benchmark and replay instructions](benchmarks/rx580/README.md) · [BPK schema](../../docs/MINICPM-PACK.md) · [Memory policy](../../docs/GPU-RESIDENCY.md) · [Example](examples/vulkan_chat.rs)
 
+## Optional CUDA runner
+
+The default Vulkan selection is unchanged. Enable the separate `cuda` feature
+for the [CUDA setup, memory policy and RTX 5080 test](benchmarks/cuda/README.md).
+It shares the Burnpack loader, host guards and tokenizer with Vulkan, and runs
+the transformer in custom CUDA kernels through `cudarc`. It does not select a
+CPU inference backend.
+
+Build just the CUDA runner and check its device identity on the NVIDIA host.
+
+```bash
+cargo build --locked --release --no-default-features --features cuda
+"${CARGO_TARGET_DIR:-target}/release/burn-fast-minicpm" cuda-info 0
+```
+
+Use the [CUDA example](examples/cuda_chat.rs) for an explicit Rust session.
+Use `cargo check --locked --features cuda` to compile both the portable
+default and the CUDA interface. The `cuda-chat` command requires an explicit
+index and full device UUID. The existing Vulkan commands retain their defaults.
+
 ## Check host safety before loading
 
 Use a trusted, immutable checkpoint. With a runtime feature enabled,

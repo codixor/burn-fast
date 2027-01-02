@@ -8,7 +8,7 @@ fn cache_cap(s: Option<String>) -> Result<Option<usize>> {
 }
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let path = args.next().context("usage: burn-fast-minicpm devices | MODEL.bpk inspect | preflight | tokens | chat auto [CACHE_MiB] | chat INDEX UUID CACHE_MiB | dual-plan [TOTAL_CACHE_MiB] | dual-chat auto [TOTAL_CACHE_MiB] [MAX_NEW_TOKENS] | dual-chat SECONDARY UUID MAIN UUID TOTAL_CACHE_MiB [MAX_NEW_TOKENS]")?;
+    let path = args.next().context("usage: burn-fast-minicpm devices | cuda-info INDEX | MODEL.bpk cuda-chat INDEX UUID [MAX_NEW_TOKENS] | MODEL.bpk inspect | preflight | tokens | chat auto [CACHE_MiB] | chat INDEX UUID CACHE_MiB | dual-plan [TOTAL_CACHE_MiB] | dual-chat auto [TOTAL_CACHE_MiB] [MAX_NEW_TOKENS] | dual-chat SECONDARY UUID MAIN UUID TOTAL_CACHE_MiB [MAX_NEW_TOKENS]")?;
     #[cfg(any(feature = "gpu", feature = "polaris"))]
     if path == "devices" {
         ensure!(args.next().is_none(), "unexpected arguments");
@@ -33,6 +33,13 @@ fn main() -> Result<()> {
                 a.portable_reason.as_deref().unwrap_or_default()
             );
         }
+        return Ok(());
+    }
+    #[cfg(feature = "cuda")]
+    if path == "cuda-info" {
+        let index = args.next().context("expected CUDA index")?.to_string_lossy().parse()?;
+        ensure!(args.next().is_none(), "unexpected arguments");
+        println!("{}", burn_fast_minicpm::cuda::device_info(index)?);
         return Ok(());
     }
     let mode = args
@@ -75,7 +82,34 @@ fn main() -> Result<()> {
                 );
             }
         }
-        #[cfg(any(feature = "gpu", feature = "polaris"))]
+        #[cfg(feature = "cuda")]
+        "cuda-chat" => {
+            use burn_fast_minicpm::cuda::Session;
+            use std::io::Write;
+            let index = args.next().context("expected CUDA index")?.parse()?;
+            let uuid = args.next().context("expected GPU UUID from cuda-info")?;
+            let limit = args.next().map(|s| s.parse::<usize>()).transpose()?.unwrap_or(128);
+            ensure!((1..=128).contains(&limit) && args.next().is_none(), "expected 1..=128 output tokens");
+            let mut session = Session::load(Checkpoint::open_protected(path)?, index, &uuid)?;
+            eprintln!("BURN_READY {}", session.snapshot());
+            for line in std::io::stdin().lines() {
+                let q = line?;
+                match q.trim() {
+                    "/exit" => break,
+                    "/clear" => {
+                        session.clear();
+                        continue;
+                    }
+                    "" => continue,
+                    _ => {}
+                }
+                println!("{}", session.reply(&q, limit)?);
+                std::io::stdout().flush()?;
+                eprintln!("BURN_TURN {}", session.snapshot());
+            }
+            session.finish()?;
+        }
+        #[cfg(any(feature = "gpu", feature = "polaris", feature = "cuda"))]
         "preflight" => {
             ensure!(args.next().is_none(), "unexpected arguments");
             let checkpoint = Checkpoint::open_protected(path)?;

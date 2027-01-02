@@ -84,6 +84,20 @@ fn stream_validates_and_reads_exact_weights_with_bounded_chunks() {
             })
             .unwrap();
         assert_eq!(data, t.data.as_bytes());
+        let mut buf = vec![0; data.len()];
+        stream.read_into(&name, &mut buf).unwrap();
+        assert_eq!(buf, data);
+        assert!(stream.read_into(&name, &mut buf[1..]).is_err());
+        assert!(stream.chunks_into(&name, &mut [], |_, _| Ok(())).is_err());
+        let mut rebuilt = Vec::new();
+        stream
+            .chunks_into(&name, &mut [0; 7], |off, part| {
+                assert_eq!(off, rebuilt.len());
+                rebuilt.extend_from_slice(part);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rebuilt, data);
     }
     assert!(StreamPack::read(Cursor::new(&bytes[..bytes.len() / 2])).is_err());
     assert!(stream.chunks("missing", |_, _| Ok(())).is_err());
@@ -144,5 +158,12 @@ fn failed_payload_read_never_publishes_partial_chunk() {
     let name = stream.weights.keys().next().unwrap();
     left.set(1);
     let result = stream.chunks(name, |_, _| panic!("published partial weight data")).unwrap_err();
+    assert!(format!("{result:#}").contains("simulated read failure"));
+    let mut dst = vec![0; stream.weights[name].bytes];
+    left.set(1);
+    let result = stream.read_into(name, &mut dst).unwrap_err();
+    assert!(format!("{result:#}").contains("simulated read failure"));
+    left.set(1);
+    let result = stream.chunks_into(name, &mut dst, |_, _| panic!("published partial DMA data")).unwrap_err();
     assert!(format!("{result:#}").contains("simulated read failure"));
 }

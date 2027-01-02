@@ -24,11 +24,11 @@ pub struct Details {
     pub expert_scale: f32,
 }
 pub struct Checkpoint {
-    #[cfg(any(feature = "gpu", feature = "polaris"))]
+    #[cfg(any(feature = "gpu", feature = "polaris", feature = "cuda"))]
     path: std::path::PathBuf,
-    #[cfg(any(feature = "gpu", feature = "polaris"))]
+    #[cfg(any(feature = "gpu", feature = "polaris", feature = "cuda"))]
     pub(crate) guard: Option<crate::safety::Guard>,
-    #[cfg(any(feature = "gpu", feature = "polaris"))]
+    #[cfg(any(feature = "gpu", feature = "polaris", feature = "cuda"))]
     pub(crate) pack: StreamPack,
     pub(crate) info: Details,
     pub(crate) text: crate::Chat,
@@ -168,11 +168,11 @@ impl Checkpoint {
         };
         let text = crate::Chat::from_fields(&meta)?;
         Ok(Self {
-            #[cfg(any(feature = "gpu", feature = "polaris"))]
+            #[cfg(any(feature = "gpu", feature = "polaris", feature = "cuda"))]
             pack,
-            #[cfg(any(feature = "gpu", feature = "polaris"))]
+            #[cfg(any(feature = "gpu", feature = "polaris", feature = "cuda"))]
             path,
-            #[cfg(any(feature = "gpu", feature = "polaris"))]
+            #[cfg(any(feature = "gpu", feature = "polaris", feature = "cuda"))]
             guard: None,
             info,
             text,
@@ -180,7 +180,7 @@ impl Checkpoint {
     }
     /// Check storage before even reading the directory. Runtime entry points
     /// recheck headroom with the exact validated weight count.
-    #[cfg(any(feature = "gpu", feature = "polaris"))]
+    #[cfg(any(feature = "gpu", feature = "polaris", feature = "cuda"))]
     pub fn open_protected(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().canonicalize().context("resolve BPK file")?;
         let guard = crate::safety::Guard::acquire(&path, 0)?;
@@ -192,7 +192,7 @@ impl Checkpoint {
     }
     /// Reserve the session and validate the host before adapter discovery. Idempotent.
     /// Runtime entry points also require this check for library callers.
-    #[cfg(any(feature = "gpu", feature = "polaris"))]
+    #[cfg(any(feature = "gpu", feature = "polaris", feature = "cuda"))]
     pub(crate) fn protect(mut self) -> Result<Self> {
         if let Some(guard) = &self.guard {
             guard.check_start(self.info.weight_bytes)?;

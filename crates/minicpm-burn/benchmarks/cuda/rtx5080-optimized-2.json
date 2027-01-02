@@ -1,0 +1,69 @@
+{
+  "model_sha256": "0e26a377746201374fb4be9c3d8c2824159357722762931f2a9d2c02cf8d71d2",
+  "prompts_sha256": "fc44eebbbaa3b578499567b97d7d50c96673e21eeaa8babe44f7c61e75e6d621",
+  "executable_sha256": "0867f3a60884f65f3ae0d5c13c378147691a44e45bc34cc2dc1161751bf025e7",
+  "uuid": "pinned-device",
+  "returncode": 0,
+  "events": [
+    [
+      0.32121230592019856,
+      "err",
+      "BURN_CUDA device=\"NVIDIA GeForce RTX 5080\" index=0 uuid=pinned-device weights=9110733696 working=205898372 reserve=1709493453 slack=134217728 total=17094934528"
+    ],
+    [
+      1.9860999609809369,
+      "err",
+      "BURN_UPLOAD checks=0.0397 mapped=0.2144 alloc=0.1421 copy=1.2113"
+    ],
+    [
+      1.9970260558184236,
+      "err",
+      "BURN_LOAD context_s=0.20760 init_s=0.21012 total_s=1.88592"
+    ],
+    [
+      1.9976981929503381,
+      "err",
+      "BURN_READY backend=cuda prefill_tokens=0 prefill_seconds=0.000000000 decode_steps=0 decode_seconds=0.000000000 resident=8844772868 mapped=471859200 reserve=1709493453 minimum_free=3298447360 samples=1110"
+    ],
+    [
+      2.110836291918531,
+      "out",
+      "Paris"
+    ],
+    [
+      2.1108619298320264,
+      "err",
+      "BURN_TURN backend=cuda prefill_tokens=27 prefill_seconds=0.097431117 decode_steps=1 decode_seconds=0.014247629 resident=8844772868 mapped=471859200 reserve=1709493453 minimum_free=3298447360 samples=1147"
+    ],
+    [
+      2.3723413329571486,
+      "out",
+      "طوكيو"
+    ],
+    [
+      2.3724040009547025,
+      "err",
+      "BURN_TURN backend=cuda prefill_tokens=62 prefill_seconds=0.193282644 decode_steps=6 decode_seconds=0.067720008 resident=8844772868 mapped=471859200 reserve=1709493453 minimum_free=3298447360 samples=1244"
+    ],
+    [
+      2.798747509950772,
+      "out",
+      "The sky looks blue because sunlight is scattered by molecules in the atmosphere, and blue light is scattered more than other colors due to its shorter wavelength."
+    ],
+    [
+      2.798803764861077,
+      "err",
+      "BURN_TURN backend=cuda prefill_tokens=26 prefill_seconds=0.096674114 decode_steps=29 decode_seconds=0.329195672 resident=8844772868 mapped=471859200 reserve=1709493453 minimum_free=3298447360 samples=1449"
+    ],
+    [
+      3.573194417869672,
+      "out",
+      "يطفو الخشب على الماء لأن كثافته أقل من كثافة الماء."
+    ],
+    [
+      3.573254972929135,
+      "err",
+      "BURN_TURN backend=cuda prefill_tokens=64 prefill_seconds=0.209881270 decode_steps=49 decode_seconds=0.563944438 resident=8844772868 mapped=471859200 reserve=1709493453 minimum_free=3298447360 samples=1804"
+    ]
+  ]
+}

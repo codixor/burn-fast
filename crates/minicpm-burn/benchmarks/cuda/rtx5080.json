@@ -1,0 +1,59 @@
+{
+  "model_sha256": "0e26a377746201374fb4be9c3d8c2824159357722762931f2a9d2c02cf8d71d2",
+  "prompts_sha256": "fc44eebbbaa3b578499567b97d7d50c96673e21eeaa8babe44f7c61e75e6d621",
+  "executable_sha256": "2e312aa686d10a9730ad708786065f665f50ec5b13217b4a34475ff1deee46b4",
+  "uuid": "pinned-device",
+  "returncode": 0,
+  "events": [
+    [
+      1.4824197720736265,
+      "err",
+      "BURN_CUDA device=\"NVIDIA GeForce RTX 5080\" index=0 uuid=pinned-device weights=9110733696 working=59542276 reserve=1709493453 slack=134217728 total=17094934528"
+    ],
+    [
+      9.95738663803786,
+      "err",
+      "BURN_READY backend=cuda prefill_tokens=0 prefill_seconds=0.000000000 decode_steps=0 decode_seconds=0.000000000 resident=5702110852 mapped=3468165120 reserve=1709493453 minimum_free=3404677120 samples=2647"
+    ],
+    [
+      13.764417465077713,
+      "out",
+      "Paris"
+    ],
+    [
+      13.764503084123135,
+      "err",
+      "BURN_TURN backend=cuda prefill_tokens=27 prefill_seconds=3.765795493 decode_steps=1 decode_seconds=0.039804505 resident=5702110852 mapped=3468165120 reserve=1709493453 minimum_free=3404677120 samples=2816"
+    ],
+    [
+      22.79674881999381,
+      "err",
+      "BURN_TURN backend=cuda prefill_tokens=62 prefill_seconds=8.794209545 decode_steps=6 decode_seconds=0.237396539 resident=5702110852 mapped=3468165120 reserve=1709493453 minimum_free=3404677120 samples=3225"
+    ],
+    [
+      22.797934478148818,
+      "out",
+      "طوكيو"
+    ],
+    [
+      27.900720462203026,
+      "out",
+      "The sky looks blue because sunlight is scattered by molecules in the atmosphere, and blue light is scattered more than other colors due to its shorter wavelength."
+    ],
+    [
+      27.90169936302118,
+      "err",
+      "BURN_TURN backend=cuda prefill_tokens=26 prefill_seconds=3.781896883 decode_steps=29 decode_seconds=1.320637954 resident=5702110852 mapped=3468165120 reserve=1709493453 minimum_free=3404677120 samples=3556"
+    ],
+    [
+      39.66048810118809,
+      "out",
+      "يطفو الخشب على الماء لأن كثافته أقل من كثافة الماء."
+    ],
+    [
+      39.660578930052,
+      "err",
+      "BURN_TURN backend=cuda prefill_tokens=64 prefill_seconds=9.439457041 decode_steps=49 decode_seconds=2.319124610 resident=5702110852 mapped=3468165120 reserve=1709493453 minimum_free=3403988992 samples=4235"
+    ]
+  ]
+}

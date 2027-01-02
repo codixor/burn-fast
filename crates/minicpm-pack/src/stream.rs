@@ -108,15 +108,38 @@ impl<R: Read + Seek> StreamPack<R> {
         Ok(Self { config, weights, reader: RefCell::new(input), buffer: RefCell::new(vec![0; CHUNK]) })
     }
 
+    /// Read a validated tensor directly into a caller-owned, exact-size buffer.
+    /// Uses the same exclusive reader as chunks, with no simultaneous file IO.
+    pub fn read_into(&self, name: &str, dst: &mut [u8]) -> Result<()> {
+        let w = self.weights.get(name).with_context(|| format!("missing weight {name}"))?;
+        ensure!(dst.len() == w.bytes, "destination size mismatch for {name}");
+        let mut file = self.reader.try_borrow_mut()?;
+        file.seek(SeekFrom::Start(w.offset))?;
+        file.read_exact(dst).with_context(|| format!("BPK read {name} at {}", w.offset))
+    }
+
     /// Stop on the first failed read or failed upload. The same file handle and
     /// scratch buffer serve every tensor, so simultaneous reads cannot fan out.
     pub fn chunks(&self, name: &str, mut upload: impl FnMut(usize, &[u8]) -> Result<()>) -> Result<()> {
+        let mut scratch = self.buffer.try_borrow_mut()?;
+        self.chunks_into(name, &mut scratch, &mut upload)
+    }
+
+    /// Use bounded, caller-owned DMA scratch. The callback must finish
+    /// consuming the slice before it returns and allows the next file read.
+    pub fn chunks_into(
+        &self,
+        name: &str,
+        scratch: &mut [u8],
+        mut upload: impl FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(!scratch.is_empty(), "empty BPK staging buffer");
         let w = self.weights.get(name).with_context(|| format!("missing weight {name}"))?;
         let mut file = self.reader.try_borrow_mut()?;
-        let mut scratch = self.buffer.try_borrow_mut()?;
         file.seek(SeekFrom::Start(w.offset))?;
-        for offset in (0..w.bytes).step_by(CHUNK) {
-            let part = &mut scratch[..CHUNK.min(w.bytes - offset)];
+        let step = scratch.len();
+        for offset in (0..w.bytes).step_by(step) {
+            let part = &mut scratch[..step.min(w.bytes - offset)];
             file.read_exact(part).with_context(|| format!("BPK read {name} at {}", w.offset + offset as u64))?;
             upload(offset, part)?;
         }

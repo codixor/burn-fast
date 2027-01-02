@@ -1,0 +1,59 @@
+{
+  "model_sha256": "0e26a377746201374fb4be9c3d8c2824159357722762931f2a9d2c02cf8d71d2",
+  "prompts_sha256": "fc44eebbbaa3b578499567b97d7d50c96673e21eeaa8babe44f7c61e75e6d621",
+  "executable_sha256": "538cff96e0b9e13839773b2d308144f1595e9cb0d476c17bbcf638bf7599d20f",
+  "uuid": "pinned-device",
+  "returncode": 0,
+  "events": [
+    [
+      1.4906061319634318,
+      "err",
+      "BURN_CUDA device=\"NVIDIA GeForce RTX 5080\" index=0 uuid=pinned-device weights=9110733696 working=59542276 reserve=1709493453 slack=134217728 total=17094934528"
+    ],
+    [
+      9.180290495045483,
+      "err",
+      "BURN_READY backend=cuda prefill_tokens=0 prefill_seconds=0.000000000 decode_steps=0 decode_seconds=0.000000000 resident=5796482692 mapped=3373793280 reserve=1709493453 minimum_free=2596270080 samples=2671"
+    ],
+    [
+      11.372554631903768,
+      "out",
+      "Paris"
+    ],
+    [
+      11.372641020920128,
+      "err",
+      "BURN_TURN backend=cuda prefill_tokens=27 prefill_seconds=2.117960894 decode_steps=1 decode_seconds=0.072935037 resident=5796482692 mapped=3373793280 reserve=1709493453 minimum_free=2596270080 samples=2840"
+    ],
+    [
+      16.664027530001476,
+      "out",
+      "طوكيو"
+    ],
+    [
+      16.66410937393084,
+      "err",
+      "BURN_TURN backend=cuda prefill_tokens=62 prefill_seconds=4.910547709 decode_steps=6 decode_seconds=0.380207309 resident=5796482692 mapped=3373793280 reserve=1709493453 minimum_free=2596270080 samples=3249"
+    ],
+    [
+      20.131862875074148,
+      "out",
+      "The sky appears blue because sunlight is scattered by molecules in the atmosphere, which causes shorter blue wavelengths to bend more than longer red ones."
+    ],
+    [
+      20.132056212052703,
+      "err",
+      "BURN_TURN backend=cuda prefill_tokens=26 prefill_seconds=1.768231587 decode_steps=27 decode_seconds=1.698565112 resident=5796482692 mapped=3373793280 reserve=1709493453 minimum_free=2596270080 samples=3568"
+    ],
+    [
+      29.31589393201284,
+      "out",
+      "يطفو الخشب على الماء لأن كثافته أقل من كثافة الماء، مما يجعل قوة الطفو تفوق وزنه."
+    ],
+    [
+      29.31603889912367,
+      "err",
+      "BURN_TURN backend=cuda prefill_tokens=64 prefill_seconds=4.019139719 decode_steps=77 decode_seconds=5.163647872 resident=5796482692 mapped=3373793280 reserve=1709493453 minimum_free=2596270080 samples=4415"
+    ]
+  ]
+}

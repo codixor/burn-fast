@@ -15,6 +15,20 @@ and 22.31 tokens/s across two pinned cards with different cache policies.
 All four replies matched. No model files are bundled. The root library
 keeps its existing default features.
 
+**[Optional MiniCPM5 CUDA backend](crates/minicpm-burn/benchmarks/cuda/README.md)** · [Rust example](crates/minicpm-burn/examples/cuda_chat.rs)
+
+With `--no-default-features --features cuda`, the standalone runner uses one
+UUID-pinned NVIDIA GPU, batches prompt tokens and reads selected experts from
+mapped RAM when needed. It checks a 10% VRAM reserve plus 128 MiB against live
+CUDA and NVML readings. Default Vulkan builds do not pull in CUDA or NVML.
+
+The [RTX 5080 benchmark](crates/minicpm-burn/benchmarks/cuda/README.md#verified-result)
+measured a median **87.17 tokens/s** and **2.04 s** to ready across three
+processes with 450 MiB offloaded. With the earlier 3,307.5 MiB offload, the
+same binary measured **37.29 tokens/s** and **3.02 s** to ready. Each run
+matched all four reference replies. The checkpoint was hashed before launch,
+so the OS file cache may have been warm.
+
 [MiniCPM5 K-block Burnpack](docs/MINICPM-PACK.md) and [optional GPU expert residency policy](docs/GPU-RESIDENCY.md) for split RAM/VRAM backends.
 
 High-performance CPU kernels, `Conv2d` vision/OCR fast paths, quantized GEMM/GEMV, and zero-copy packed weight formats for [Burn](https://burn.dev) 0.22.1 — plus standalone no-Burn CPU builds via `--no-default-features`.
@@ -154,5 +168,5 @@ cargo deny --locked -L error check
 ## License
 
 The main library is dual-licensed under `MIT OR Apache-2.0` ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
-The Polaris shaders and dispatch port have [separate licensing](crates/minicpm-burn/NOTICE.md).
+The Polaris shaders, dispatch port and CUDA kernel port have [separate licensing](crates/minicpm-burn/NOTICE.md).
 Uses RustingStrata by Vasyl Trefilov.
