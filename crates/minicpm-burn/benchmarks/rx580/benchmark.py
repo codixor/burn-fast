@@ -28,7 +28,7 @@ def prompts():
     return raw
 
 
-def verify(events):
+def verify(events, cap_mib=5400, *, require_process_budget=False):
     prompts()
     replies = [(t, line) for t, stream, line in events if stream == "out"]
     require(len(replies) == 4, "expected four complete replies")
@@ -45,9 +45,14 @@ def verify(events):
         return result
 
     _, policy = rows("Burn VRAM policy:")[0]
-    opening = policy["available"]
+    # Only archived single-card traces used available bytes as the baseline.
+    modern = "process_budget" in policy
+    require(modern or not require_process_budget, "missing reported process budget")
+    opening = policy["process_budget"] if modern else policy["available"]
+    used_at_open = policy.get("opening_usage", -1) if modern else 0
     floor = (opening + 9) // 10
-    require(opening > 0 and floor == policy["reserve"] and policy["limit"] == opening - floor,
+    require(opening > used_at_open >= 0 and floor == policy["reserve"]
+            and policy["limit"] == opening - used_at_open - floor >= 0,
             "invalid opening reserve")
     ready, start = rows("BURN_READY ")[0]
     turns = rows("BURN_TURN ", 4)
@@ -59,7 +64,11 @@ def verify(events):
                 "missing budget observations")
         require(stats["min_free"] >= floor and stats["min_margin"] >= 0
                 and stats["below_reserve"] == 0, "reserve breach")
-        require(0 <= stats["cache_bytes"] <= 5400 << 20, "cache cap exceeded")
+        if modern:
+            budget = stats.get("process_budget", 0)
+            require(budget > 0 and stats.get("reserve") == max(floor, (budget + 9) // 10),
+                    "mismatched process budget sample")
+        require(0 <= stats["cache_bytes"] <= cap_mib << 20, "cache cap exceeded")
         previous = stats["checks"]
     prefill = steps = 0
     duration = 0.0
@@ -77,9 +86,10 @@ def verify(events):
     _, live = rows("Burn live cache:")[0]
     require(live["decode_checks"] >= steps and live["below_reserve"] == 0, "missing decode checks")
     _, finish = rows("Burn VRAM finish:")[0]
-    capacity = finish["free"] + finish["used"]
+    capacity = finish.get("process_budget", 0) if modern else finish["free"] + finish["used"]
+    require(capacity > 0 and capacity == finish["free"] + finish["used"], "invalid final process budget")
     reserve = max(floor, (capacity + 9) // 10)
-    room = capacity - max(finish["allocated"], finish["used"]) - reserve
+    room = capacity - max(used_at_open + finish["allocated"], finish["used"]) - reserve
     require(finish["reserve"] == reserve and finish["remaining"] == room and room >= 0,
             "incorrect live reserve")
     require(final["processed_tokens"] == prefill + steps and math.isfinite(duration), "bad total")
@@ -92,6 +102,11 @@ def verify(events):
 
 def run_gpu(args):
     require(args.index >= 0 and re.fullmatch("[0-9a-fA-F]{32}", args.uuid), "invalid GPU selection")
+    # Do not scan a multi-GiB checkpoint on a host that already fails preflight.
+    probe = subprocess.run([str(args.exe.resolve(strict=True)), str(args.model.resolve()), "preflight"],
+                           capture_output=True, text=True, timeout=60, check=False)
+    require(probe.returncode == 0 and re.fullmatch(r"BURN_HOST_OK weights=[1-9][0-9]*", probe.stdout.strip()),
+            f"protected host preflight failed: {probe.stderr.strip()}")
     with args.model.open("rb") as source:
         require(hashlib.file_digest(source, "sha256").hexdigest() == MODEL, "different BPK")
     data = prompts() + b"/exit\n"
@@ -106,7 +121,7 @@ def run_gpu(args):
 
     begin = time.perf_counter()
     with subprocess.Popen([str(args.exe.resolve(strict=True)), str(args.model.resolve()),
-                           "chat", str(args.index), args.uuid, "5400"],
+                           "chat", str(args.index), args.uuid, "3072"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
         threads = [threading.Thread(target=read, args=(pipe, kind))
                    for pipe, kind in [(p.stdout, "out"), (p.stderr, "err")]]
@@ -132,7 +147,8 @@ def main():
         events = json.loads((HERE / "record.json").read_text(encoding="utf-8"))
     else:
         events = run_gpu(args)
-    print(json.dumps(verify(events), indent=2))
+    print(json.dumps(verify(events, 5400 if args.mode == "verify" else 3072,
+                            require_process_budget=args.mode == "run"), indent=2))
 
 
 if __name__ == "__main__":

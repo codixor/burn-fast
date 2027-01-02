@@ -1,32 +1,10 @@
 //! Only packed bytes cross the host/device boundary. The GPU reads the K-blocks.
-use crate::{format::*, gpu::Device, kernels as k, policy::MIB};
+use crate::{format::*, gpu::Device, kernels as k};
 use anyhow::{Context, Result, ensure};
 use burn_fast_minicpm_pack::StreamPack;
 use burn_wgpu::CubeTensor;
 use cubecl::server::Handle;
 
-pub(crate) fn preflight(bytes: u64) -> Result<()> {
-    ensure!(usize::BITS >= 64 && cfg!(target_endian = "little"), "64-bit little-endian host required");
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    let required = bytes.checked_add(3072 * MIB).context("host reservation overflow")?;
-    ensure!(
-        sys.available_memory() >= required,
-        "insufficient physical memory for packed weights and 3 GiB host reserve"
-    );
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        let mut status =
-            MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-        // SAFETY: initialized, correctly sized output buffer for this synchronous query.
-        ensure!(
-            unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullAvailPageFile >= required,
-            "insufficient Windows commit headroom"
-        );
-    }
-    Ok(())
-}
 pub(crate) fn words(device: &Device, data: &[u32]) -> Handle {
     device.data(bytemuck::cast_slice(data))
 }
@@ -42,9 +20,14 @@ impl Raw {
         let stride = dir.bytes / n;
         ensure!(stride > 0 && stride.is_multiple_of(4), "invalid packed stride");
         let mut bytes = Vec::new();
+        crate::safety::host(dir.bytes.try_into()?)?;
         bytes.try_reserve_exact(dir.bytes)?;
         p.chunks(name, |off, b| {
-            ensure!(off == bytes.len() && off + b.len() <= dir.bytes, "invalid chunk");
+            ensure!(
+                off == bytes.len() && off.checked_add(b.len()).is_some_and(|end| end <= dir.bytes),
+                "invalid chunk"
+            );
+            crate::safety::host(0)?;
             bytes.extend_from_slice(b);
             Ok(())
         })?;

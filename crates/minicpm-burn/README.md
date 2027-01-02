@@ -6,6 +6,20 @@ vocabulary, merge rules, model settings and packed Q4_K / Q6_K weights.
 
 [Benchmark and replay instructions](benchmarks/rx580/README.md) · [BPK schema](../../docs/MINICPM-PACK.md) · [Memory policy](../../docs/GPU-RESIDENCY.md) · [Example](examples/vulkan_chat.rs)
 
+## Check host safety before loading
+
+Use a trusted, immutable checkpoint. With a runtime feature enabled,
+`burn-fast-minicpm /path/model.bpk preflight` checks the session lease,
+storage on Windows, and host headroom. It reads only the BPK directory
+and configuration after the initial checks pass. It creates no GPU device
+and reads no weight tensors. A successful preflight does not reserve future
+capacity. Chat repeats the checks and validates the live GPU heaps.
+
+If a storage check fails, stop. Back up important data and resolve the disk
+health or telemetry issue before attempting model work. Older executables
+cannot enforce these protections. See [MiniCPM memory safety](SAFETY.md)
+for the assumptions, controls and offline audit.
+
 ## Automatic Vulkan selection
 
 Run the commands from `crates/minicpm-burn` in a checkout of
@@ -27,9 +41,9 @@ target/release/burn-fast-minicpm devices
 # Select a compatible GPU and its kernels from the live inventory.
 target/release/burn-fast-minicpm /path/model.bpk chat auto
 # Optional cache ceiling in MiB. The 10% floor takes precedence.
-target/release/burn-fast-minicpm /path/model.bpk chat auto 5400
+target/release/burn-fast-minicpm /path/model.bpk chat auto 3072
 # Or require the exact index and 32-digit hexadecimal UUID printed by devices.
-target/release/burn-fast-minicpm /path/model.bpk chat INDEX UUID 5400
+target/release/burn-fast-minicpm /path/model.bpk chat INDEX UUID 3072
 ```
 
 The commands assume Cargo's default target directory. Windows adds `.exe`.
@@ -38,6 +52,67 @@ one specific GPU must remain idle. Device order can change with the loader,
 driver or active ICDs. A pin must match both identifiers. There is no CPU
 inference, migration after opening a session, or retry on a second card
 after a load or execution failure.
+
+### Opt-in two-GPU split
+
+Multi-GPU execution is **off by default**. Build with `--features vulkan` or
+`--no-default-features --features polaris`. Choose one of these commands.
+
+```text
+burn-fast-minicpm MODEL.bpk chat auto
+burn-fast-minicpm MODEL.bpk dual-plan [TOTAL_CACHE_MiB]
+burn-fast-minicpm MODEL.bpk dual-chat auto [TOTAL_CACHE_MiB] [MAX_NEW_TOKENS]
+burn-fast-minicpm MODEL.bpk dual-chat SECONDARY_INDEX SECONDARY_UUID MAIN_INDEX MAIN_UUID TOTAL_CACHE_MiB [MAX_NEW_TOKENS]
+```
+
+- `chat auto` still selects one card.
+- `dual-plan` reads the protected BPK directory and queries Vulkan. It prints
+  both devices, display roles, process budgets, reserve bytes, block ranges,
+  mapped RAM and cache ceilings without creating logical devices, loading
+  weights or submitting inference. Ranges exclude the upper endpoint.
+- `dual-chat auto` explicitly enables automatic pairing. The default total
+  cache ceiling is 5120 MiB. For example, `dual-chat auto 5120 32` limits
+  each reply to 32 new tokens. The session selects exactly two devices,
+  even when the system reports more.
+- Use the last command to pin the two devices manually. Get each index
+  and UUID from `devices` with the same Vulkan loader configuration.
+
+Automatic selection checks both orders of each eligible native pair. It
+compares vendor, shader profile, subgroup and FP64 capability, then checks
+the process budgets, buffer limits and coherent mapped RAM. Duplicate
+UUIDs and matching Windows adapter identifiers are rejected. When Windows
+identifies the primary display adapter, it cannot take the heavier stage.
+Two known non-primary adapters are preferred. When display information
+is unavailable the role is reported as unknown. Remaining ties use available
+bytes after reserve, then UUID. Use manual pins for a specific display role.
+
+The preview is a snapshot. Opening a session repeats admission against
+current memory and rechecks each device identity. If no safe pair fits,
+dual mode returns an error. It never switches to a single card or CPU.
+For Rust callers, use `vulkan::dual_plan(checkpoint, cap_bytes)`,
+`vulkan::Session::dual_auto(checkpoint, cap_bytes)`, or
+`vulkan::Session::dual(checkpoint, secondary, main, cap_bytes)`.
+The preview consumes its protected checkpoint and releases the lease.
+
+This experimental execution path requires
+two distinct, compatible native discrete GPUs. Opening still enforces storage,
+physical RAM, commit and checkpoint lease checks. The first card takes at
+least 60% of weight bytes, the main card at most 40%, rounded to whole
+layers. Each card keeps its own 10% reserve from the reported Vulkan process
+budget. For example, 7.4 decimal GB means 6.66 GB before existing usage,
+mandatory buffers and workspace. This number is illustrative.
+
+The optional output limit accepts 1 to 128 tokens per reply (default 128).
+The total cache limit caps optional expert replicas across both devices.
+A 5120 MiB limit gives RX 580 ceilings of 3072 and 2048 MiB. A value of
+zero disables replicas. Both cards can independently evict copies to stay
+within their live budgets. Expert originals stay mapped in RAM. The only
+inter-stage payload is the hidden state, copied via RAM after a fence.
+The output GPU handles final scoring. The CPU never evaluates layers.
+See [Windows NVMe policy](SAFETY.md#historical-errors-on-the-windows-nvme)
+for the optional fixed historical error reference on the system disk.
+See [split and memory accounting](../../docs/GPU-RESIDENCY.md#opt-in-two-stage-minicpm5).
+See the [pinned two-GPU measurements](benchmarks/rx580/README.md#two-pinned-rx-580s).
 
 ### What the selector checks
 
@@ -63,7 +138,7 @@ and maximum allocation sizes. Compute and copy share one queue if a dedicated
 transfer queue is unavailable. The native selector uses capabilities across
 vendors. The RX 580 name only identifies its tuned profile.
 
-Session startup checks the checkpoint's largest bank, fixed allocations and
+Single-card startup checks the checkpoint's largest bank, fixed allocations and
 workspace before choosing an eligible GPU. It prefers native compute, then
 discrete portable compute, then integrated portable compute. Within a class
 it prefers the most usable live memory, then the lowest loader index. The
@@ -76,7 +151,8 @@ Enter one question per line. Use `/clear` for a new conversation or `/exit`
 to drain transfers. The 2,048-token context includes room for 128 greedy
 output tokens. The optional cache cap only limits retained expert copies.
 Omit it in automatic mode for dynamic sizing or set it to zero to disable
-retention. CPU work covers tokenization, I/O and scheduling.
+retention. On a single RX 580, automatic and explicit caps are limited to
+3,072 MiB even if a larger ceiling is requested. CPU work covers tokenization, I/O and scheduling.
 
 ### Reuse from another Rust project
 
@@ -91,10 +167,11 @@ and commit the application lockfile. A local path dependency should point to
 example](examples/vulkan_chat.rs) and [native pinned example](examples/polaris_chat.rs).
 
 1. Call `vulkan::adapters()?` to show candidates without loading weights.
-2. Open a trusted, immutable BPK with `Checkpoint::open(path)?`. Use
+2. Open a trusted, immutable BPK with `Checkpoint::open_protected(path)?`. Use
    `vulkan::Session::auto(checkpoint, usize::MAX)?` or
-   `vulkan::Session::pinned(checkpoint, index, uuid, cap_bytes)?`. The Rust
-   API takes bytes. The CLI takes MiB. `adapter()` identifies the chosen path.
+   `vulkan::Session::pinned(checkpoint, index, uuid, cap_bytes)?`. For a pair use
+   `vulkan::Session::dual_auto(checkpoint, 5120usize << 20)?`. The Rust API
+   takes bytes. The CLI takes MiB. `adapter()` identifies the leading GPU.
 3. Use `reply(question)` on the owning thread. Common-prefix KV reuse is
    automatic. `snapshot()` reports timings and budget counters. `clear()`
    resets chat history while retaining the model.
@@ -117,9 +194,12 @@ for decode. GPU shaders read immutable packed expert banks from system RAM.
 The host uses aggregate hit counts to schedule DMA into a bounded VRAM cache.
 Address tables are updated after fencing the copies. The CPU handles text,
 commands, memory management, and I/O. All model math runs on Vulkan.
-The model load checks host memory and Windows commit, including 6 GiB of
-headroom. The VRAM floor is at least 10% of opening available VRAM and
-increases with usable capacity. Additional workspace and a 608 MiB target
+Loading is sequential. Shader preparation completes before tensor reads,
+and each expert bank is fenced before the next bank. The separate coherent
+non-local heap has its own 10% floor. Host RAM and Windows commit must each
+cover the packed weights plus 6 GiB at startup and new host allocations
+plus 5 GiB at runtime. Each VRAM floor uses 10% of the higher of the opening and
+current reported process budgets, rounded up to whole bytes. Additional workspace and a 608 MiB target
 margin limit cache admission. Samples cannot prevent another process from
 making an intervening allocation. See the [budget equations](../../docs/GPU-RESIDENCY.md#polaris-live-budget)
 for the exact floor and controller thresholds.
@@ -136,7 +216,10 @@ for the exact floor and controller thresholds.
 
 ### Recorded result
 
-**One final release run on 31 December 2026** measured 25.42 tokens/s over
+The saved numbers predate these guards and the 3,072 MiB RX 580 ceiling.
+They do not validate performance or output on the guarded build.
+
+**One release run on 31 December 2026** measured 25.42 tokens/s over
 85 decode steps after 179 prompt tokens in four English and Arabic turns.
 Ready took 8.32 s and the first complete reply took 9.42 s including load.
 The four replies matched the saved native reference byte for byte. There
@@ -188,7 +271,7 @@ use burn_fast_minicpm::{Checkpoint, Device, Model, Options};
 use std::path::Path;
 
 fn reply(path: &Path, index: usize, uuid: &str, question: &str) -> anyhow::Result<String> {
-    let pack = Checkpoint::open(path)?;
+    let pack = Checkpoint::open_protected(path)?;
     let device = Device::open(index, uuid)?;
     let mut session = Model::load(device, pack, Options { cache_limit_bytes: 512 << 20 })?;
     let ids = session.tokenizer().prompt(&[], question)?;
@@ -228,7 +311,7 @@ target/release/burn-fast-minicpm /path/model.bpk wgpu-chat INDEX UUID 512
 
 Type a question per line, `/clear` to reset chat or `/exit` to close.
 The last numeric argument caps optional expert copies in MiB. It defaults to
-4,096 MiB. Zero disables retention while still staging active experts on the
+4,096 MiB, clamped to 3,072 MiB on RX 580. Zero disables retention while still staging active experts on the
 GPU. Every model operation uses Burn WGPU and CubeCL, with WGSL templates for
 packed projections, RMS normalization, rotary positions, gated attention,
 expert routing, SwiGLU and accumulation. Burn performs residual additions
@@ -246,12 +329,13 @@ activations and KV storage. Prior speed figures do not apply.
 
 ## Memory and failure handling
 
-- The host check requires the packed host banks plus 3 GiB of available RAM.
-  Windows also checks available commit. For the tested BPK the expert weights
+- The shared host guard requires packed weights plus 6 GiB to start. At
+  runtime it checks a 5 GiB floor for physical RAM and Windows commit.
+  For the tested BPK the expert weights
   alone occupy 8,206,417,920 bytes. Keep the source file immutable during loading.
 - Checkpoint reads use 4 MiB chunks. A weight is assembled in host memory
   before upload. Matrix bindings are at most 16 MiB each.
-- The cache targets a reserve of at least 10% of initially available VRAM
+- The cache targets at least 10% of the reported process budget at opening and during use
   and holds additional workspace for transient operations. It accounts for
   allocator reservations and checks driver estimates at layer boundaries.
   Shrinking waits for GPU work, releases entries and rechecks memory.

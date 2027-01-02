@@ -115,6 +115,7 @@ impl Vk {
                 && down.rows == gate.cols
                 && down.cols == gate.rows
                 && addresses != 0
+                && self.owns(tiles)
                 && tiles.len() >= 48 * n + 24
                 && mats.iter().all(|m| spec(m.ty).is_ok()),
             "invalid MiniCPM5 prefill tile"

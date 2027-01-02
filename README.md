@@ -6,10 +6,14 @@ The standalone `burn-fast-minicpm` crate runs MiniCPM5-15B-A2.5B Q4_K_M using a
 Burn 0.22.1 backend with GPU-readable RAM and a dynamic VRAM cache. Enable `vulkan` and
 run `devices` to list hardware. Use `chat auto` for native 32/64-lane
 kernels or portable Vulkan on compatible discrete and integrated GPUs.
-The default build stays portable. Both paths keep a dynamic 10% reserve
-with no CPU inference. The saved four-turn RX 580 run measured 25.42
-decode tokens/s. No model files are bundled. The root library keeps its
-existing default features.
+The default build stays portable and single-GPU. With the native kernels
+enabled, use [`dual-plan` or `dual-chat auto`](crates/minicpm-burn/README.md#opt-in-two-gpu-split)
+to preview or run a 60/40 split across two compatible Vulkan cards.
+Each GPU retains its own dynamic 10% reserve. Inference stays on GPU.
+The archived four-turn RX 580 runs measured 25.42 tokens/s on one card
+and 22.31 tokens/s across two pinned cards with different cache policies.
+All four replies matched. No model files are bundled. The root library
+keeps its existing default features.
 
 [MiniCPM5 K-block Burnpack](docs/MINICPM-PACK.md) and [optional GPU expert residency policy](docs/GPU-RESIDENCY.md) for split RAM/VRAM backends.
 

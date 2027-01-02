@@ -18,6 +18,13 @@ const HEADS: usize = 32;
 const KV_HEADS: usize = 2;
 const Q: usize = HEADS * HD;
 const KV: usize = KV_HEADS * HD;
+pub(super) const KV_BYTES: usize = CTX * KV * 2 * 2;
+pub(super) const BRIDGE_BYTES: usize = CHUNK * H * size_of::<u32>();
+
+fn hidden_words(rows: usize) -> Result<usize> {
+    ensure!((1..=CHUNK).contains(&rows), "invalid stage transfer length");
+    Ok(rows * H)
+}
 const DENSE: usize = 8192;
 const VOCAB: usize = 130560;
 const DECODE: u64 = 0x42504b01;
@@ -90,16 +97,17 @@ trait MiniOps: Backend {
 }
 impl MiniOps for Native {
     fn rms(x: &Tensor, norm: &W, eps: f32, xq: u64, res: Option<&Tensor>) -> Result<Tensor> {
+        ensure!(x.card().gpu().owns(norm.buf()), "foreign RMS weights");
         let y = x.card().temp(x.rows, H)?;
         if let Some(r) = res {
             x.unique();
-            ensure!((r.rows, r.cols) == (x.rows, x.cols), "residual shape");
+            ensure!(r.card() == x.card() && (r.rows, r.cols) == (x.rows, x.cols), "residual shape or device");
         }
         x.card().gpu().rms_norm_q(x.ptr(), H, norm.ptr, y.ptr(), H, H, x.rows, eps, xq, res.map_or(0, Tensor::ptr))?;
         Ok(y)
     }
     fn project(x: &Tensor, w: &W, xq: u64, prefill: bool) -> Result<Tensor> {
-        ensure!(x.cols == w.cols, "projection shape");
+        ensure!(x.cols == w.cols && x.card().gpu().owns(w.buf()), "projection shape or device");
         let y = x.card().temp(x.rows, w.rows)?;
         if prefill {
             x.card().vk().burn_dense(w, x.rows, x.ptr(), y.ptr(), 0)?;
@@ -111,12 +119,14 @@ impl MiniOps for Native {
     }
     fn pair(x: &Tensor, a: &W, b: &W, xq: u64) -> Result<(Tensor, Tensor)> {
         ensure!(a.cols == x.cols && b.cols == x.cols && x.rows == 1, "pair shape");
+        ensure!(x.card().gpu().owns(a.buf()) && x.card().gpu().owns(b.buf()), "foreign paired weights");
         let y = x.card().temp(1, a.rows)?;
         let z = x.card().temp(1, b.rows)?;
         x.card().vk().burn_project(a, Some(b), x.ptr(), xq, y.ptr(), z.ptr())?;
         Ok((y, z))
     }
     fn lookup(emb: &W, ids: &[u32], dst: &Tensor) -> Result<()> {
+        ensure!(dst.card().gpu().owns(emb.buf()), "foreign embedding");
         let stride = emb.ty.row_bytes(H as u64);
         ensure!(ids.len() == dst.rows && dst.cols == H, "embedding shape");
         for (i, &id) in ids.iter().enumerate() {
@@ -138,19 +148,24 @@ fn weight(pack: &Pack, card: &Card, name: &str, rows: usize, cols: usize, float:
     );
     ensure!(t.bytes == ty.row_bytes(cols as u64) * rows, "bad byte count for {name}");
     let buf = if name == "token_embd.weight" {
-        let (buf, ptr) = card.gpu().alloc_host_mapped(t.bytes)?.context("Vulkan mapped embedding required")?;
-        ensure!(!ptr.is_null() && buf.len() == t.bytes, "invalid embedding mapping");
-        // SAFETY: fresh coherent allocation, exclusively owned until upload returns.
-        let dest = unsafe { std::slice::from_raw_parts_mut(ptr, t.bytes) };
-        pack.chunks(name, |off, bytes| {
-            dest[off..off + bytes.len()].copy_from_slice(bytes);
-            Ok(())
+        let buf = card.gpu().load_mapped(t.bytes, |dest| {
+            pack.chunks(name, |off, bytes| {
+                card.check_loading()?;
+                dest.get_mut(off..)
+                    .and_then(|to| to.get_mut(..bytes.len()))
+                    .context("embedding chunk outside mapping")?
+                    .copy_from_slice(bytes);
+                Ok(())
+            })
         })?;
         eprintln!("GPU embedding table: {} MiB mapped RAM", t.bytes >> 20);
         buf
     } else {
         let buf = card.alloc(t.bytes)?;
-        pack.chunks(name, |off, bytes| card.gpu().htod(bytes, &buf, off))?;
+        pack.chunks(name, |off, bytes| {
+            card.check_loading()?;
+            card.gpu().htod(bytes, &buf, off)
+        })?;
         buf
     };
     Ok(W::new(ty, rows, cols, buf))
@@ -202,11 +217,12 @@ impl SwiGlu {
     }
 }
 pub struct Transformer {
-    card: Card,
-    embed: W,
+    pub(super) card: Card,
+    embed: Option<W>,
+    bridge: Option<Buf>,
     blocks: Vec<Block>,
-    last_norm: W,
-    lm_head: W,
+    last_norm: Option<W>,
+    lm_head: Option<W>,
     eps: f32,
     theta: f32,
     scale: f32,
@@ -221,7 +237,9 @@ pub struct Transformer {
     closed: bool,
 }
 impl Transformer {
-    pub fn load(card: Card, pack: &Pack, c: &Details) -> Result<Self> {
+    pub fn load(card: Card, pack: &Pack, c: &Details, range: std::ops::Range<usize>) -> Result<Self> {
+        let is_input = range.start == 0;
+        let is_output = range.end == L + 1;
         ensure!(
             c.norm_epsilon.is_finite()
                 && c.norm_epsilon > 0.
@@ -232,28 +250,36 @@ impl Transformer {
                 && pack.weights.len() == 418,
             "unsupported MiniCPM5 layout"
         );
-        let (cache, (embed, last_norm, lm_head, blocks, s, input, token)) = Residency::new(&card, pack, || {
-            let dense_time = std::time::Instant::now();
-            let embed = weight(pack, &card, "token_embd.weight", VOCAB, H, false)?;
-            let last_norm = weight(pack, &card, "output_norm.weight", 1, H, true)?;
-            let lm_head = weight(pack, &card, "output.weight", VOCAB, H, false)?;
-            let blocks = (0..=L).map(|i| Block::load(&card, pack, i)).collect::<Result<Vec<_>>>()?;
-            let s = Scratch::new(&card)?;
-            let input = card.temp(1, H)?;
-            let token = card.alloc(4)?;
-            card.gpu().sync()?;
-            eprintln!("Dense upload {:.3}s", dense_time.elapsed().as_secs_f64());
-            Ok((embed, last_norm, lm_head, blocks, s, input, token))
-        })?;
+        let (cache, (embed, last_norm, lm_head, blocks, s, input, token, bridge)) =
+            Residency::new(&card, pack, range.clone(), || {
+                let dense_time = std::time::Instant::now();
+                let embed = is_input.then(|| weight(pack, &card, "token_embd.weight", VOCAB, H, false)).transpose()?;
+                let last_norm = is_output.then(|| weight(pack, &card, "output_norm.weight", 1, H, true)).transpose()?;
+                let lm_head = is_output.then(|| weight(pack, &card, "output.weight", VOCAB, H, false)).transpose()?;
+                let blocks = range
+                    .map(|i| {
+                        card.vk().check_host(0)?;
+                        Block::load(&card, pack, i)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let s = Scratch::new(&card)?;
+                let input = card.temp(1, H)?;
+                let token = card.alloc(4)?;
+                let bridge = (!is_output).then(|| card.alloc(BRIDGE_BYTES)).transpose()?;
+                card.gpu().sync()?;
+                eprintln!("Dense upload {:.3}s", dense_time.elapsed().as_secs_f64());
+                Ok((embed, last_norm, lm_head, blocks, s, input, token, bridge))
+            })?;
         eprintln!(
-            "{}: {} blocks, {} routed experts. GPU embeddings to argmax. No CPU expert worker.",
+            "{}: {} blocks, {} routed experts. GPU stage input={is_input} output={is_output}.",
             Native::name(&card),
             blocks.len(),
-            L * N
+            cache.banks.len() * N
         );
         Ok(Self {
             card,
             embed,
+            bridge,
             blocks,
             last_norm,
             lm_head,
@@ -418,20 +444,27 @@ impl Transformer {
     }
     fn forward(&self, mut x: Tensor, prompt: bool, need_token: bool) -> Result<()> {
         let g = self.card.gpu();
-        for (i, b) in self.blocks.iter().enumerate() {
+        let mut bank = 0;
+        ensure!(x.card() == &self.card && x.cols == H && (1..=CHUNK).contains(&x.rows), "invalid stage input");
+        for b in &self.blocks {
             let out = self.attention(&b.attn, &x, prompt)?;
             let q8 = if prompt { 0 } else { self.s.hq.addr() };
             let h = Native::rms(&x, &b.norm, self.eps, q8, Some(&out))?;
             if let Some(r) = &b.router {
-                self.routed(i - 1, r, &h, &b.ff, &x, prompt)?;
+                self.routed(bank, r, &h, &b.ff, &x, prompt)?;
+                bank += 1;
             } else {
                 x = Native::float_add(x, b.ff.apply(&h, &self.s, prompt)?);
             }
         }
-        if need_token {
+        ensure!(bank == self.cache.banks.len(), "stage router count");
+        if let Some(bridge) = &self.bridge {
+            ensure!(x.cols == H && x.ptr() == x.buf().addr() && x.card() == &self.card, "invalid stage output");
+            g.dtod(x.buf(), 0, bridge, 0, hidden_words(x.rows)? * size_of::<u32>())?;
+        } else if need_token {
             let q8 = if prompt { 0 } else { self.s.hq.addr() };
-            let h = Native::rms(&x.last(), &self.last_norm, self.eps, q8, None)?;
-            let logits = Native::project(&h, &self.lm_head, q8, false)?;
+            let h = Native::rms(&x.last(), self.last_norm.as_ref().context("missing final norm")?, self.eps, q8, None)?;
+            let logits = Native::project(&h, self.lm_head.as_ref().context("missing output")?, q8, false)?;
             let token = Native::float_argmax(logits, 1, IntDType::I32);
             g.dtod(token.buf(), 0, &self.token, 0, 4)?;
         }
@@ -450,7 +483,28 @@ impl Transformer {
         self.card.check_vram(stage)?;
         Ok(())
     }
-    pub fn prompt(&mut self, pos: usize, ids: &[u32]) -> Result<u32> {
+    // get() fences the producer before copying raw FP32 bits. Only owned
+    // host bytes cross devices. No device address is valid on the other card.
+    fn transfer(&self, tail: &mut Self, pos: usize, rows: usize, prompt: bool, last: bool) -> Result<()> {
+        ensure!(self.card != tail.card && tail.embed.is_none() && tail.bridge.is_none(), "invalid output stage");
+        let words = hidden_words(rows)?;
+        let buffer = self.bridge.as_ref().context("missing stage bridge")?;
+        let bits = self.card.gpu().get::<u32>(buffer, 0, words)?;
+        tail.cache.rebalance(&tail.card, tail.steps, !prompt)?;
+        let gpu = tail.card.gpu();
+        gpu.put(&[pos as i32, 0], &tail.s.step, 0)?;
+        if prompt {
+            let x = tail.card.temp(rows, H)?;
+            gpu.put(&bits, x.buf(), 0)?;
+            tail.forward(x, true, last)?;
+            gpu.kick()
+        } else {
+            ensure!(rows == 1, "decode bridge must be a single row");
+            gpu.put(&bits, tail.input.buf(), 0)?;
+            gpu.graph(DECODE)
+        }
+    }
+    pub fn prompt(&mut self, mut tail: Option<&mut Self>, pos: usize, ids: &[u32]) -> Result<u32> {
         ensure!(valid_prompt(pos, ids.len()), "prompt outside context");
         let g = self.card.gpu();
         let mut done = 0;
@@ -458,14 +512,26 @@ impl Transformer {
             if done > 0 {
                 self.cache.rebalance(&self.card, self.steps, false)?;
             }
-            g.put(&[(pos + done) as i32, 0], &self.s.step, 0)?;
+            let start = pos + done;
+            g.put(&[start as i32, 0], &self.s.step, 0)?;
             let x = self.card.temp(slice.len(), H)?;
-            Native::lookup(&self.embed, slice, &x)?;
+            Native::lookup(self.embed.as_ref().context("missing embedding")?, slice, &x)?;
             done += slice.len();
             self.forward(x, true, done == ids.len())?;
-            g.kick()?;
+            if let Some(out) = tail.as_deref_mut() {
+                self.transfer(out, start, slice.len(), true, done == ids.len())?;
+            } else {
+                g.kick()?;
+            }
         }
-        let id = self.read_id()?;
+        let id = if let Some(out) = tail {
+            let id = out.read_id()?;
+            out.prefilled += ids.len();
+            out.cache.finish(out.card.gpu(), ids.len(), Phase::Prompt)?;
+            id
+        } else {
+            self.read_id()?
+        };
         if self.prefilled == 0 {
             eprintln!("Burn GPU prefill: grouped 8x64 indirect tiles, fused decode attention");
         }
@@ -488,14 +554,22 @@ impl Transformer {
         eprintln!("Decode graph prepared in {:.3}ms, no inference", t.elapsed().as_secs_f64() * 1000.);
         Ok(())
     }
-    pub fn step(&mut self, pos: usize, id: u32) -> Result<u32> {
+    pub fn step(&mut self, tail: Option<&mut Self>, pos: usize, id: u32) -> Result<u32> {
         ensure!(pos < CTX, "context exhausted");
         self.cache.rebalance(&self.card, self.steps, true)?;
         let g = self.card.gpu();
         g.put(&[pos as i32, 0], &self.s.step, 0)?;
-        Native::lookup(&self.embed, &[id], &self.input)?;
+        Native::lookup(self.embed.as_ref().context("missing embedding")?, &[id], &self.input)?;
         g.graph(DECODE)?;
-        let next = self.read_id()?;
+        let next = if let Some(out) = tail {
+            self.transfer(out, pos, 1, false, true)?;
+            let id = out.read_id()?;
+            out.steps += 1;
+            out.cache.finish(out.card.gpu(), 1, Phase::Decode)?;
+            id
+        } else {
+            self.read_id()?
+        };
         self.steps += 1;
         self.cache.finish(g, 1, Phase::Decode)?;
         Ok(next)
@@ -506,7 +580,10 @@ impl Transformer {
         self.cache.rebalance(&self.card, self.steps, false)?;
         self.cache.report();
         g.sync()?;
-        ensure!(self.cache.routes == ((self.prefilled + self.steps) * L * K) as u64, "missing routes");
+        ensure!(
+            self.cache.routes == ((self.prefilled + self.steps) * self.cache.banks.len() * K) as u64,
+            "missing routes"
+        );
         ensure!(self.recordings.get() == 1, "expected one resident decode graph");
         eprintln!(
             "verified GPU routes={} graph recordings={} replays={} promotions={} prompt_tokens={} decode_steps={}",
@@ -542,4 +619,14 @@ fn reject_invalid_prompt_before_kv_write() {
     assert!(valid_prompt(CTX - CHUNK, CHUNK));
     assert!(!valid_prompt(CTX - CHUNK, CHUNK + 1));
     assert!(!valid_prompt(usize::MAX, 1));
+}
+
+#[test]
+fn bounded_hidden_handoff() {
+    assert_eq!(hidden_words(1).unwrap() * 4, 8192);
+    assert_eq!(hidden_words(CHUNK).unwrap() * 4, BRIDGE_BYTES);
+    assert_eq!(BRIDGE_BYTES, 512 * 1024);
+    for n in [0, CHUNK + 1, usize::MAX] {
+        assert!(hidden_words(n).is_err());
+    }
 }

@@ -1,0 +1,128 @@
+{
+  "mode": "dual-chat pinned",
+  "model_sha256": "0e26a377746201374fb4be9c3d8c2824159357722762931f2a9d2c02cf8d71d2",
+  "exe_sha256": "4c8e919d53ec8fc924df1d125a4620bf6e86500048d9aed5896200df673eec3a",
+  "after_clear": "In one paragraph of 65 to 75 words, explain to a child how sunlight turns water from a lake into clouds and then rain. Use simple English and no title.",
+  "events": [
+    [
+      0.5529102000000421,
+      "err",
+      "Burn VRAM policy: index=1 process_budget=7520018432 opening_usage=524288 limit=6767492300 reserve=752001844 bytes"
+    ],
+    [
+      8.03807339999912,
+      "err",
+      "Burn VRAM policy: index=0 process_budget=7520018432 opening_usage=786432 limit=6767230156 reserve=752001844 bytes"
+    ],
+    [
+      8.051260100000945,
+      "err",
+      "Burn dual MiniCpmVulkan(1) blocks=0..18 weights=5619845760 mapped=5266145280 cache_ceiling=3221225472"
+    ],
+    [
+      8.051299500002642,
+      "err",
+      "Burn dual MiniCpmVulkan(0) blocks=18..28 weights=3490887936 mapped=3090677760 cache_ceiling=2147483648"
+    ],
+    [
+      16.319313899999543,
+      "err",
+      "BURN_READY prefill_tokens: 0, prefill_seconds: 0.000000000, decode_steps: 0, decode_seconds: 0.000000000, processed_tokens: 0, cache_bytes: 3219922944, checks: 2080, min_free: 3905982464, min_margin: 3153980620, opening_floor: 752001844, below_reserve: 0, secondary_process_budget: 7520018432, secondary_reserve: 752001844, main_process_budget: 7520018432, main_reserve: 752001844, main_cache_bytes: 2145927168, main_checks: 1284, main_min_free: 4722913280, main_min_margin: 3970911436, main_opening_floor: 752001844, main_below_reserve: 0"
+    ],
+    [
+      17.569914300001983,
+      "out",
+      "Paris"
+    ],
+    [
+      17.569997600003262,
+      "err",
+      "BURN_TURN prefill_tokens: 27, prefill_seconds: 1.194446900, decode_steps: 1, decode_seconds: 0.052785200, processed_tokens: 28, cache_bytes: 3219922944, checks: 2096, min_free: 3898052608, min_margin: 3146050764, opening_floor: 752001844, below_reserve: 0, secondary_process_budget: 7520018432, secondary_reserve: 752001844, main_process_budget: 7520018432, main_reserve: 752001844, main_cache_bytes: 2145927168, main_checks: 1300, main_min_free: 4701941760, main_min_margin: 3949939916, main_opening_floor: 752001844, main_below_reserve: 0"
+    ],
+    [
+      18.78912280000077,
+      "out",
+      "طوكيو"
+    ],
+    [
+      18.78926810000121,
+      "err",
+      "BURN_TURN prefill_tokens: 62, prefill_seconds: 0.957543900, decode_steps: 6, decode_seconds: 0.260486900, processed_tokens: 96, cache_bytes: 3219922944, checks: 2113, min_free: 3884879872, min_margin: 3132878028, opening_floor: 752001844, below_reserve: 0, secondary_process_budget: 7520018432, secondary_reserve: 752001844, main_process_budget: 7520018432, main_reserve: 752001844, main_cache_bytes: 2145927168, main_checks: 1318, main_min_free: 4683067392, main_min_margin: 3931065548, main_opening_floor: 752001844, main_below_reserve: 0"
+    ],
+    [
+      20.764826200000243,
+      "out",
+      "The sky looks blue because sunlight is scattered by molecules in the atmosphere, and blue light is scattered more than other colors due to its shorter wavelength."
+    ],
+    [
+      20.76496049999696,
+      "err",
+      "BURN_TURN prefill_tokens: 26, prefill_seconds: 0.546600400, decode_steps: 29, decode_seconds: 1.428232700, processed_tokens: 151, cache_bytes: 3219922944, checks: 2147, min_free: 3884879872, min_margin: 3132878028, opening_floor: 752001844, below_reserve: 0, secondary_process_budget: 7520018432, secondary_reserve: 752001844, main_process_budget: 7520018432, main_reserve: 752001844, main_cache_bytes: 2145927168, main_checks: 1353, main_min_free: 4683067392, main_min_margin: 3931065548, main_opening_floor: 752001844, main_below_reserve: 0"
+    ],
+    [
+      23.69848240000283,
+      "out",
+      "يطفو الخشب على الماء لأن كثافته أقل من كثافة الماء."
+    ],
+    [
+      23.698611200001324,
+      "err",
+      "BURN_TURN prefill_tokens: 64, prefill_seconds: 0.863874700, decode_steps: 49, decode_seconds: 2.068759500, processed_tokens: 264, cache_bytes: 3219922944, checks: 2201, min_free: 3884879872, min_margin: 3132878028, opening_floor: 752001844, below_reserve: 0, secondary_process_budget: 7520018432, secondary_reserve: 752001844, main_process_budget: 7520018432, main_reserve: 752001844, main_cache_bytes: 2145927168, main_checks: 1408, main_min_free: 4683067392, main_min_margin: 3931065548, main_opening_floor: 752001844, main_below_reserve: 0"
+    ],
+    [
+      23.698787900000752,
+      "control",
+      "clear and send longer prompt"
+    ],
+    [
+      27.685704099996656,
+      "out",
+      "Sunlight shines on lake water and makes it warm. The warm water gets excited and turns into tiny invisible drops called water vapor, which float up into the sky. High up, the air is cool, so the vapor cools and clumps into little droplets, making fluffy white clouds. When clouds get too full and heavy, they cannot hold more water, so they let it fall as rain."
+    ],
+    [
+      27.68583789999684,
+      "err",
+      "BURN_TURN prefill_tokens: 48, prefill_seconds: 0.799499500, decode_steps: 78, decode_seconds: 3.186562900, processed_tokens: 390, cache_bytes: 3219922944, checks: 2284, min_free: 3884879872, min_margin: 3132878028, opening_floor: 752001844, below_reserve: 0, secondary_process_budget: 7520018432, secondary_reserve: 752001844, main_process_budget: 7520018432, main_reserve: 752001844, main_cache_bytes: 2145927168, main_checks: 1492, main_min_free: 4683067392, main_min_margin: 3931065548, main_opening_floor: 752001844, main_below_reserve: 0"
+    ],
+    [
+      27.686303199996473,
+      "err",
+      "Burn live cache: checks=176 shrinks=0 grows=0 bytes=3219922944 min_free=3884879872 peak_used=3635138560 decode_checks=163 peak_bp=4834 below_reserve=0 min_room=3132878028"
+    ],
+    [
+      27.686602900001162,
+      "err",
+      "verified GPU routes=106080 graph recordings=1 replays=163 promotions=1425 prompt_tokens=227 decode_steps=163"
+    ],
+    [
+      27.687117800000124,
+      "err",
+      "Burn live cache: checks=180 shrinks=0 grows=0 bytes=2145927168 min_free=4683067392 peak_used=2836951040 decode_checks=163 peak_bp=3773 below_reserve=0 min_room=3931065548"
+    ],
+    [
+      27.687398900001426,
+      "err",
+      "verified GPU routes=62400 graph recordings=1 replays=163 promotions=755 prompt_tokens=227 decode_steps=163"
+    ],
+    [
+      27.68765020000137,
+      "err",
+      "Burn VRAM main-finish: MiniCpmVulkan(0) process_budget=7520018432 free=4683067392 used=2836951040 allocated=2589078056 remaining=3931065548 bytes reserve=752001844"
+    ],
+    [
+      27.687809100003506,
+      "err",
+      "Burn VRAM finish: MiniCpmVulkan(1) process_budget=7520018432 free=3884879872 used=3635138560 allocated=3633879076 remaining=3132878028 bytes reserve=752001844"
+    ],
+    [
+      27.687825499997416,
+      "err",
+      "BURN_FINAL prefill_tokens: 48, prefill_seconds: 0.799499500, decode_steps: 78, decode_seconds: 3.186562900, processed_tokens: 390, cache_bytes: 3219922944, checks: 2286, min_free: 3884879872, min_margin: 3132878028, opening_floor: 752001844, below_reserve: 0, secondary_process_budget: 7520018432, secondary_reserve: 752001844, main_process_budget: 7520018432, main_reserve: 752001844, main_cache_bytes: 2145927168, main_checks: 1494, main_min_free: 4683067392, main_min_margin: 3931065548, main_opening_floor: 752001844, main_below_reserve: 0"
+    ],
+    [
+      28.962472699997306,
+      "exit",
+      0
+    ]
+  ]
+}

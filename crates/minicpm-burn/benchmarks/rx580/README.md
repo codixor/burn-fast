@@ -1,5 +1,11 @@
 # MiniCPM5 RX 580 benchmark
 
+**Historical data.** These numbers predate the protected loader. The saved
+records keep their original 5,400 MiB limit. New runs use a ceiling of
+3,072 MiB and require a successful host preflight before the model digest
+is read. Chat repeats the checks under its own lease. A rejected check
+ends the attempt. See [safety conditions](../../SAFETY.md).
+
 Four-turn comparisons on Windows, recorded 2026-12-31. The
 standalone Polaris runner used a single AMD Radeon RX 580, Burn 0.22.1,
 Rust 1.100.0, a release build with thin LTO, and MiniCPM5-15B-A2.5B
@@ -107,3 +113,33 @@ Unicode normalization is applied to reply text. The executable digest identifies
 the measured build. A rebuild can have a different digest.
 
 Uses RustingStrata by Vasyl Trefilov. See [licensing](../../NOTICE.md).
+
+## Two pinned RX 580s
+
+A separate Windows release run used two pinned RX 580s, the same Q4_K_M
+checkpoint and four prompts, a 5120 MiB total replica ceiling, and sequential
+loading. It predates automatic pair selection. The two runs used different
+memory policies and startup guards, so the timing difference includes
+more than the cost of moving hidden states between GPUs.
+
+| Archived run | Ready | First full reply | Decode | Matching replies |
+|---|---:|---:|---:|---:|
+| One RX 580, historical 5400 MiB | 8.32 s | 9.42 s | 25.42 tokens/s | 4/4 |
+| Two RX 580s, 3072 + 2048 MiB | 16.32 s | 17.57 s | 22.31 tokens/s | 4/4 |
+
+Both records cover 179 prompt tokens and 85 decode steps. The two-card
+run was 12.25% slower on this workload. It assigned blocks 0–17 to the
+secondary card and 18–27 to the main card, or 61.68% and 38.32% of weight
+bytes. After `/clear` a separate 78-step response measured 24.48 tokens/s
+with the cache warm. There is no matched single-card fifth turn.
+
+Across the complete two-card run, 2,286 secondary and 1,494 main budget
+samples recorded zero reserve breaches. Each opening floor was 752,001,844
+bytes. The counters verified 106,080 and 62,400 GPU expert routes respectively.
+Samples do not establish continuous protection between observations.
+
+Run `python -B verify_dual.py` from this directory to verify the saved
+[filtered trace](dual-rx580.json) against the original four replies,
+token counts, routes, caps and both cards' reserve samples. The trace
+includes the extra prompt and omits host-specific storage diagnostics.
+This offline verification neither runs a model nor measures a new speed.

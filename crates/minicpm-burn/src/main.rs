@@ -1,8 +1,14 @@
 use anyhow::{Context, Result, bail, ensure};
 use burn_fast_minicpm::Checkpoint;
+#[cfg(any(feature = "polaris", feature = "gpu"))]
+const DEFAULT_DUAL_CAP: usize = 5120 << 20;
+#[cfg(any(feature = "polaris", feature = "gpu"))]
+fn cache_cap(s: Option<String>) -> Result<Option<usize>> {
+    s.map(|v| v.parse::<usize>()?.checked_mul(1 << 20).context("cache cap overflow")).transpose()
+}
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let path = args.next().context("usage: burn-fast-minicpm devices | MODEL.bpk inspect | tokens | chat auto [CACHE_MiB] | chat INDEX UUID CACHE_MiB")?;
+    let path = args.next().context("usage: burn-fast-minicpm devices | MODEL.bpk inspect | preflight | tokens | chat auto [CACHE_MiB] | chat INDEX UUID CACHE_MiB | dual-plan [TOTAL_CACHE_MiB] | dual-chat auto [TOTAL_CACHE_MiB] [MAX_NEW_TOKENS] | dual-chat SECONDARY UUID MAIN UUID TOTAL_CACHE_MiB [MAX_NEW_TOKENS]")?;
     #[cfg(any(feature = "gpu", feature = "polaris"))]
     if path == "devices" {
         ensure!(args.next().is_none(), "unexpected arguments");
@@ -13,11 +19,12 @@ fn main() -> Result<()> {
         ensure!(!cards.adapters.is_empty(), "no eligible hardware Vulkan GPU");
         for a in cards.adapters {
             println!(
-                "{} {} {} {:?} free={} reserve={} subgroup={:?} fp64={} dedicated_transfer={} {}",
+                "{} {} {} {:?} process_budget={} free={} reserve={} subgroup={:?} fp64={} dedicated_transfer={} {}",
                 a.index,
                 a.uuid,
                 a.name,
                 a.profile,
+                a.process_budget_bytes,
                 a.free_bytes,
                 a.opening_reserve_bytes,
                 a.subgroup_size,
@@ -39,7 +46,41 @@ fn main() -> Result<()> {
     // differently. Hardware discovery is explicitly requested with chat auto.
     #[cfg(any(feature = "gpu", feature = "polaris"))]
     let automatic = mode == "chat" && args.peek().is_some_and(|arg| arg == "auto");
+    #[cfg(not(feature = "polaris"))]
+    ensure!(
+        !matches!(mode.as_str(), "dual-chat" | "dual-plan"),
+        "dual mode requires the native polaris or vulkan feature"
+    );
     match mode.as_str() {
+        #[cfg(feature = "polaris")]
+        "dual-plan" => {
+            let cap = cache_cap(args.next())?.unwrap_or(DEFAULT_DUAL_CAP);
+            ensure!(args.next().is_none(), "unexpected arguments");
+            let pair = burn_fast_minicpm::vulkan::dual_plan(Checkpoint::open_protected(path)?, cap)?;
+            for (role, stage) in [("secondary", pair.secondary), ("main", pair.main)] {
+                let a = stage.adapter;
+                let display = stage.primary_display.map_or("unknown", |yes| if yes { "yes" } else { "no" });
+                println!(
+                    "BURN_DUAL_PLAN role={role} index={} uuid={} name={:?} primary_display={display} blocks={:?} weights={} mapped={} cache_ceiling={} process_budget={} free={} reserve={}",
+                    a.index,
+                    a.uuid,
+                    a.name,
+                    stage.blocks,
+                    stage.weight_bytes,
+                    stage.mapped_bytes,
+                    stage.cache_ceiling_bytes,
+                    a.process_budget_bytes,
+                    a.free_bytes,
+                    a.opening_reserve_bytes
+                );
+            }
+        }
+        #[cfg(any(feature = "gpu", feature = "polaris"))]
+        "preflight" => {
+            ensure!(args.next().is_none(), "unexpected arguments");
+            let checkpoint = Checkpoint::open_protected(path)?;
+            println!("BURN_HOST_OK weights={}", checkpoint.details().weight_bytes);
+        }
         "inspect" | "tokens" => {
             ensure!(args.next().is_none(), "unexpected arguments");
             let checkpoint = Checkpoint::open(path)?;
@@ -64,10 +105,11 @@ fn main() -> Result<()> {
             }
         }
         #[cfg(any(feature = "polaris", feature = "gpu"))]
-        "chat" if automatic || cfg!(feature = "polaris") => {
+        "chat" | "dual-chat" if automatic || cfg!(feature = "polaris") => {
             use burn_fast_minicpm::vulkan::Session;
             use std::io::Write;
             let target = args.next().context("expected auto or an explicit device index and UUID")?;
+            let dual = mode == "dual-chat";
             let pin = if target == "auto" {
                 None
             } else {
@@ -76,18 +118,36 @@ fn main() -> Result<()> {
                     args.next().context("expected UUID")?,
                 ))
             };
-            let cap = args
-                .next()
-                .map(|s| s.parse::<usize>())
-                .transpose()?
-                .map(|n| n.checked_mul(1 << 20).context("cache cap overflow"))
-                .transpose()?;
-            ensure!(automatic || cap.is_some(), "expected cache limit in MiB for a pinned native session");
-            let cap = cap.unwrap_or(usize::MAX);
+            #[cfg(feature = "polaris")]
+            let second_pin = if dual && pin.is_some() {
+                let index = args.next().context("expected main GPU index")?.parse::<usize>()?;
+                let uuid = args.next().context("expected main GPU UUID")?;
+                let (first, id) = pin.as_ref().context("missing secondary pin")?;
+                burn_fast_minicpm::polaris::Session::validate_pair((*first, id), (index, &uuid))?;
+                Some((index, uuid))
+            } else {
+                None
+            };
+            let cap = cache_cap(args.next())?;
+            ensure!(pin.is_none() || cap.is_some(), "expected cache limit in MiB for a pinned native session");
+            let cap = cap.unwrap_or(if dual { DEFAULT_DUAL_CAP } else { usize::MAX });
+            let max_new = if dual { args.next().map(|s| s.parse::<usize>()).transpose()?.unwrap_or(128) } else { 128 };
+            ensure!((1..=128).contains(&max_new), "output limit must be 1..=128");
             ensure!(args.next().is_none(), "unexpected arguments");
-            let pack = Checkpoint::open(path)?;
+            let pack = Checkpoint::open_protected(path)?;
             let mut session = match pin {
-                Some((index, uuid)) => Session::pinned(pack, index, &uuid, cap)?,
+                Some((index, uuid)) => {
+                    #[cfg(feature = "polaris")]
+                    if let Some((other, id)) = second_pin {
+                        Session::dual(pack, (index, &uuid), (other, &id), cap)?
+                    } else {
+                        Session::pinned(pack, index, &uuid, cap)?
+                    }
+                    #[cfg(not(feature = "polaris"))]
+                    Session::pinned(pack, index, &uuid, cap)?
+                }
+                #[cfg(feature = "polaris")]
+                None if dual => Session::dual_auto(pack, cap)?,
                 None => Session::auto(pack, cap)?,
             };
             eprintln!("BURN_READY {}", session.snapshot());
@@ -98,7 +158,7 @@ fn main() -> Result<()> {
                     "/clear" => session.clear(),
                     "" => continue,
                     text => {
-                        let reply = session.reply(text)?;
+                        let reply = session.reply_limited(text, max_new)?;
                         println!("{reply}");
                         std::io::stdout().flush()?;
                         eprintln!("BURN_TURN {}", session.snapshot());
@@ -118,7 +178,7 @@ fn main() -> Result<()> {
                 opts.cache_limit_bytes = cap.parse::<u64>()?.checked_mul(1 << 20).context("cache cap overflow")?;
             }
             ensure!(args.next().is_none(), "unexpected arguments");
-            let checkpoint = Checkpoint::open(path)?;
+            let checkpoint = Checkpoint::open_protected(path)?;
             let gpu = Device::open(index, &uuid)?;
             eprintln!("Burn WGPU on {} ({uuid})", gpu.name);
             let mut model = Model::load(gpu, checkpoint, opts)?;

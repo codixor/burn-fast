@@ -91,6 +91,8 @@ pub struct Model {
     cache: Cache,
     history: Vec<u32>,
     failed: bool,
+    // Last to drop, after model storage.
+    guard: crate::safety::Guard,
 }
 fn prefix(previous: &[u32], ids: &[u32], limit: usize) -> Result<usize> {
     ensure!(
@@ -112,10 +114,11 @@ fn check_loading(g: &Device, b: &Budget) -> Result<()> {
 impl Model {
     /// Load all immutable expert banks in memory and create just the fixed device tensors.
     pub fn load(gpu: Device, checkpoint: Checkpoint, options: Options) -> Result<Self> {
-        let Checkpoint { pack, info, text } = checkpoint;
+        let Checkpoint { pack, info, text, guard, .. } = checkpoint.protect()?;
+        let guard = guard.context("missing protected session")?;
         let embed_len = pack.weights["token_embd.weight"].bytes as u64;
         let host = embed_len + info.expert_bytes;
-        preflight(host)?;
+        guard.check(host)?;
         let budget = Budget::new(gpu.heap()?);
         let base = info.weight_bytes - host + (LAYERS * 2 * CONTEXT * KV * 4) as u64 + 32 * MIB;
         // UMA host banks and device allocations compete for physical pages.
@@ -123,11 +126,11 @@ impl Model {
         // avoid retaining a second copy of those same experts on shared RAM.
         let ceiling = if gpu.integrated() {
             let required = host.checked_add(base + 608 * MIB).context("UMA size overflow")?;
-            preflight(required)?;
+            guard.check(required)?;
             budget.initial(host + base, 0)?;
             0
         } else {
-            options.cache_limit_bytes
+            crate::safety::cache_limit(options.cache_limit_bytes, gpu.rx580())
         };
         budget.initial(base, ceiling)?;
         let embed = Raw::load(&pack, "token_embd.weight", VOCAB)?;
@@ -137,13 +140,14 @@ impl Model {
         let mut remaining = info.expert_bytes;
         for i in 0..LAYERS {
             if i > 0 {
-                preflight(remaining)?;
+                guard.check(remaining)?;
                 let bank = Bank::load(&pack, i)?;
                 for s in ["gate", "up", "down"] {
                     remaining -= pack.weights[&format!("blk.{i}.ffn_{s}_exps.weight")].bytes as u64;
                 }
                 banks.push(bank);
             }
+            guard.check(remaining)?;
             check_loading(&gpu, &budget)?;
             blocks.push(Block::load(&gpu, &pack, i)?);
             gpu.barrier()?;
@@ -155,7 +159,22 @@ impl Model {
         let ranks = (0..TOP as u32).map(|i| words(&gpu, &[i])).collect();
         let mut cache = Cache::new(banks, budget, base, ceiling)?;
         cache.boundary(&gpu)?;
-        Ok(Self { gpu, info, text, embed, kind, blocks, last_norm, head, ranks, cache, history: vec![], failed: false })
+        guard.check(0)?;
+        Ok(Self {
+            gpu,
+            info,
+            text,
+            embed,
+            kind,
+            blocks,
+            last_norm,
+            head,
+            ranks,
+            cache,
+            history: vec![],
+            failed: false,
+            guard,
+        })
     }
     pub fn tokenizer(&self) -> &crate::Chat {
         &self.text
@@ -177,6 +196,7 @@ impl Model {
         self.history.truncate(shared);
         // Prevent reuse after a failed or unwound partial forward.
         self.failed = true;
+        self.guard.check(0)?;
         self.cache.boundary(&self.gpu)?;
         let mut out = vec![];
         for &id in &ids[shared..ids.len() - 1] {
@@ -195,10 +215,12 @@ impl Model {
         self.cache.stats.decode_steps = out.len();
         self.cache.stats.decode_seconds = decoding.elapsed().as_secs_f64();
         self.cache.boundary(&self.gpu)?;
+        self.guard.check(0)?;
         self.failed = false;
         Ok(out)
     }
     fn step(&mut self, id: u32, sample: bool) -> Result<Option<u32>> {
+        self.guard.check(0)?;
         let g = &self.gpu;
         let pos = self.history.len();
         ensure!(pos < CONTEXT && (id as usize) < VOCAB, "token index out of bounds");
@@ -215,6 +237,7 @@ impl Model {
         let mut x = g.tensor(D);
         g.dispatch(k::EMBED, (D / 64) as u32, &[&packed, &x.handle, &self.kind]);
         for (i, b) in self.blocks.iter().enumerate() {
+            self.guard.check(0)?;
             self.cache.boundary(g)?;
             x = b.attention(g, x, &params);
             let h = rms(g, &x, &b.ffnorm, &params);
@@ -246,10 +269,14 @@ impl Model {
     }
     /// Drain the queue, release retained handles, then ask Burn to clean unused pools.
     pub fn finish(self) -> Result<()> {
+        ensure!(!self.failed, "failed session cannot be finalized successfully");
+        self.guard.check(0)?;
         self.cache.check_final(&self.gpu)?;
         ensure!(self.stats().samples.below_reserve == 0, "sampled VRAM reserve breach");
         let client = self.gpu.client.clone();
-        drop(self);
+        let _lease = self.guard;
+        // Drop GPU resources before pool cleanup, retaining the session lease.
+        drop((self.gpu, self.embed, self.kind, self.blocks, self.last_norm, self.head, self.ranks, self.cache));
         client.memory_cleanup().map_err(|e| anyhow::anyhow!("Burn cleanup failed: {e:?}"))
     }
 }

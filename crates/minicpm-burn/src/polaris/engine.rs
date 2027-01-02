@@ -67,32 +67,54 @@ pub struct DeviceLimit {
     pub minimum_free: usize,
     pub minimum_capacity: usize,
     pub minimum_room: usize,
+    pub max_charge: usize,
 }
+#[derive(Clone, Copy)]
 pub struct Budget {
-    pub free: usize,
+    pub reported: usize,
     pub used: usize,
+}
+impl Budget {
+    // Keep the original context charged. The driver can lag allocations, or
+    // report more usage than its shrunken budget. Never reconstruct the budget
+    // from a saturated free-byte count.
+    pub fn sample(self, opening_used: usize, floor: usize, allocated: usize) -> Sample {
+        let reserve = floor.max(self.reported.div_ceil(10));
+        let charged = (self.used as i128).max(opening_used as i128 + allocated as i128);
+        Sample {
+            reported: self.reported,
+            free: self.reported.saturating_sub(self.used),
+            used: self.used,
+            allocated,
+            reserve,
+            room: self.reported as i128 - reserve as i128 - charged,
+        }
+    }
 }
 impl DeviceLimit {
     fn permits(&self, b: Budget, cost: usize) -> bool {
-        let used = b.used.saturating_sub(self.opening_used);
-        let cap = b.free.saturating_add(used);
-        let floor = self.floor.max(cap.div_ceil(10));
-        let room = cap.saturating_sub(used.max(self.retained)).saturating_sub(floor);
-        b.free >= self.minimum_free
-            && cap >= self.minimum_capacity
+        let s = b.sample(self.opening_used, self.floor, self.retained);
+        let room = s.remaining();
+        s.free >= self.minimum_free
+            && b.reported >= self.minimum_capacity
             && room >= self.minimum_room
             && cost > 0
-            && cost.saturating_add(self.extra) <= room
+            && cost <= self.max_charge
+            && cost.checked_add(self.extra).is_some_and(|n| n <= room)
     }
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Monitor {
+    pub last_reported: usize,
+    pub last_reserve: usize,
     pub checks: u64,
     pub min_free: usize,
     pub min_margin: i128,
     pub below_reserve: u64,
 }
+use super::memory::{MappedHeap, Reading};
 use super::plan::Plan;
+use crate::safety::Guard;
 use crate::vulkan::Instance;
 struct Core {
     inst: Instance,
@@ -102,9 +124,12 @@ struct Core {
     heap: usize,
     families: [u32; 2],
     plan: Plan,
+    rx580: bool,
     max_alloc: u64,
     max_count: u32,
     active: std::sync::atomic::AtomicU32,
+    mapped: MappedHeap,
+    guard: Arc<Guard>,
 }
 impl Drop for Core {
     fn drop(&mut self) {
@@ -112,16 +137,23 @@ impl Drop for Core {
     }
 }
 impl Core {
-    fn open(index: usize, uuid: &str) -> Result<Arc<Self>> {
+    fn open(index: usize, uuid: &str, guard: Arc<Guard>) -> Result<Arc<Self>> {
         // Perform all identity/capability checks before creating a logical device.
         unsafe {
             let inst = Instance::open()?;
             let api = &inst.api;
             let pd = *api.enumerate_physical_devices()?.get(index).context("missing Vulkan adapter")?;
-            let (card, mem, heap) = crate::vulkan::probe(api, pd, index)?;
+            let crate::vulkan::Probed { card, mem, heap, .. } = crate::vulkan::probe(api, pd, index)?;
             ensure!(card.uuid == uuid, "selected Vulkan device changed, aborting");
             let p = api.get_physical_device_properties(pd);
             let plan = Plan::inspect(api, pd, &p, &mem, heap)?;
+            // Do not pool disjoint budgets or fall back to a BAR aperture.
+            let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+            api.get_physical_device_memory_properties2(pd, &mut props);
+            let (mapped_index, reading) =
+                super::memory::best_heap(&mem, &b).context("no non-local coherent memory type")?;
+            let mapped = MappedHeap::new(mapped_index, reading)?;
             let families = plan.families;
             let qs =
                 families.map(|i| vk::DeviceQueueCreateInfo::default().queue_family_index(i).queue_priorities(&[1.]));
@@ -160,20 +192,32 @@ impl Core {
                 heap,
                 families,
                 plan,
+                rx580: card.rx580,
                 max_alloc: plan.max_alloc,
                 max_count: p.limits.max_memory_allocation_count,
                 active: 0.into(),
+                mapped,
+                guard,
             }))
         }
     }
-    fn budget(&self) -> Result<Budget> {
+    fn telemetry(&self) -> Result<(Budget, Reading)> {
         let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
         unsafe { self.inst.api.get_physical_device_memory_properties2(self.pd, &mut p) };
         let cap = b.heap_budget[self.heap].min(self.mem.memory_heaps[self.heap].size) as usize;
         ensure!(cap > 0, "no live VRAM budget");
         let used = b.heap_usage[self.heap] as usize;
-        Ok(Budget { free: cap.saturating_sub(used), used })
+        let i = self.mapped.index;
+        Ok((
+            Budget { reported: cap, used },
+            Reading { budget: b.heap_budget[i].min(self.mem.memory_heaps[i].size), usage: b.heap_usage[i] },
+        ))
+    }
+    fn budget(&self) -> Result<Budget> {
+        let (local, mapped) = self.telemetry()?;
+        self.mapped.check(mapped, 0)?;
+        Ok(local)
     }
     fn alloc(self: &Arc<Self>, bytes: usize, limit: Option<DeviceLimit>) -> Result<Option<Buf>> {
         ensure!(
@@ -183,9 +227,6 @@ impl Core {
             "allocation beyond device limits"
         );
         let host = limit.is_none();
-        if host {
-            super::memory::check_host_headroom(bytes, 5 << 30)?;
-        }
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST
@@ -201,9 +242,19 @@ impl Core {
         unsafe {
             let buf = self.dev.create_buffer(&desc, None)?;
             self.active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut owner = Storage { core: self.clone(), buf, mem: vk::DeviceMemory::null(), mapped: 0, charge: 0 };
+            let mut owner = Storage {
+                core: self.clone(),
+                buf,
+                mem: vk::DeviceMemory::null(),
+                mapped: 0,
+                charge: 0,
+                mapped_charge: 0,
+            };
             let req = self.dev.get_buffer_memory_requirements(buf);
-            ensure!(req.size <= self.max_alloc, "driver allocation too large");
+            ensure!(
+                req.size >= bytes as u64 && req.size <= self.max_alloc && req.size <= isize::MAX as u64,
+                "invalid driver allocation size"
+            );
             let kind = (0..self.mem.memory_type_count)
                 .filter(|i| req.memory_type_bits & (1 << i) != 0)
                 .filter(|&i| {
@@ -213,7 +264,7 @@ impl Core {
                         return false;
                     }
                     if host {
-                        !self.mem.memory_heaps[t.heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                        t.heap_index as usize == self.mapped.index
                             && !flags.contains(Mem::DEVICE_LOCAL)
                             && flags.contains(Mem::HOST_VISIBLE | Mem::HOST_COHERENT)
                     } else {
@@ -224,10 +275,16 @@ impl Core {
                 .min_by_key(|&i| self.mem.memory_types[i as usize].property_flags.contains(Mem::HOST_VISIBLE))
                 .context("no matching dedicated or coherent non-local heap")?;
             if let Some(limit) = limit {
+                self.guard.check(0)?;
                 if !limit.permits(self.budget()?, req.size as usize) {
                     return Ok(None);
                 }
                 owner.charge = req.size as usize;
+            } else {
+                self.guard.check(req.size)?;
+                self.mapped.charge(self.telemetry()?.1, req.size)?;
+                // Storage rolls this charge back on every early return.
+                owner.mapped_charge = req.size;
             }
             let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let info = vk::MemoryAllocateInfo::default()
@@ -239,6 +296,8 @@ impl Core {
             if host {
                 owner.mapped = self.dev.map_memory(owner.mem, 0, req.size, vk::MemoryMapFlags::empty())? as usize;
                 ensure!(owner.mapped != 0, "null host mapping");
+                self.guard.check(0)?;
+                self.mapped.check(self.telemetry()?.1, 0)?;
             }
             let addr = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
             ensure!(addr != 0 && addr.is_multiple_of(16), "unusable GPU address");
@@ -252,6 +311,7 @@ struct Storage {
     mem: vk::DeviceMemory,
     mapped: usize,
     charge: usize,
+    mapped_charge: u64,
 }
 impl Drop for Storage {
     fn drop(&mut self) {
@@ -263,6 +323,9 @@ impl Drop for Storage {
             d.destroy_buffer(self.buf, None);
             if self.mem != vk::DeviceMemory::null() {
                 d.free_memory(self.mem, None);
+            }
+            if self.mapped_charge > 0 {
+                self.core.mapped.release(self.mapped_charge);
             }
             self.core.active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -420,6 +483,12 @@ impl Drop for Lane {
     }
 }
 type Key = (&'static str, Vec<u32>);
+/// Every flag represents a possible current or pending address user.
+/// This pure predicate is tested independently of a Vulkan device.
+fn retirement_ready(blockers: [bool; 7]) -> bool {
+    !blockers.into_iter().any(|busy| busy)
+}
+
 struct State {
     main: Lane,
     transfer: Lane,
@@ -479,11 +548,12 @@ pub struct Vk {
     monitor: Mutex<Monitor>,
 }
 impl Vk {
-    pub fn new(index: usize, uuid: &str, cap: usize) -> Result<Self> {
-        let core = Core::open(index, uuid)?;
+    pub fn new(index: usize, uuid: &str, cap: usize, guard: Arc<Guard>, readback_bytes: usize) -> Result<Self> {
+        let core = Core::open(index, uuid, guard)?;
+        let cap = crate::safety::cache_limit(cap as u64, core.rx580) as usize;
         let mapped = |n: usize| core.alloc(n, None)?.context("host buffer");
         let staging = mapped(4 << 20)?;
-        let readback = mapped(32 << 10)?;
+        let readback = mapped(readback_bytes.max(32 << 10))?;
         let scratch = mapped(16 << 10)?;
         let main = Lane::new(&core, 0)?;
         let transfer = Lane::new(&core, 1)?;
@@ -521,7 +591,14 @@ impl Vk {
             core,
             state: Mutex::new(state),
             cap,
-            monitor: Mutex::new(Monitor { checks: 0, min_free: usize::MAX, min_margin: i128::MAX, below_reserve: 0 }),
+            monitor: Mutex::new(Monitor {
+                last_reported: 0,
+                last_reserve: 0,
+                checks: 0,
+                min_free: usize::MAX,
+                min_margin: i128::MAX,
+                below_reserve: 0,
+            }),
         })
     }
     fn st(&self) -> std::sync::MutexGuard<'_, State> {
@@ -529,6 +606,8 @@ impl Vk {
     }
     pub fn observe(&self, s: Sample) {
         let mut m = self.monitor.lock().unwrap();
+        m.last_reported = s.reported;
+        m.last_reserve = s.reserve;
         m.checks += 1;
         m.min_free = m.min_free.min(s.free);
         m.min_margin = m.min_margin.min(s.room);
@@ -537,24 +616,59 @@ impl Vk {
     pub fn monitor(&self) -> Monitor {
         *self.monitor.lock().unwrap()
     }
+    pub fn check_host(&self, bytes: u64) -> Result<()> {
+        self.core.guard.check(bytes)
+    }
+    pub fn check_mapped_capacity(&self, bytes: u64) -> Result<()> {
+        self.core.mapped.check(self.core.telemetry()?.1, bytes)
+    }
     pub fn device_budget(&self) -> Result<Budget> {
         self.core.budget()
     }
     pub fn alloc_guarded(&self, n: usize, limit: DeviceLimit) -> Result<Option<Buf>> {
         self.core.alloc(n, Some(limit))
     }
-    pub fn alloc_host_mapped(&self, n: usize) -> Result<Option<(Buf, *mut u8)>> {
-        Ok(self.core.alloc(n, None)?.map(|b| {
-            let ptr = b.owner.mapped as *mut u8;
-            (b, ptr)
-        }))
+    /// Only publish a fully initialized, exclusively filled coherent mapping.
+    /// A failed read drops the private buffer and its heap charge together.
+    pub fn load_mapped(&self, n: usize, fill: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<Buf> {
+        let b = self.core.alloc(n, None)?.context("Vulkan mapped RAM required")?;
+        let ptr = b.owner.mapped as *mut u8;
+        ensure!(!ptr.is_null() && b.len() == n && n <= isize::MAX as usize, "invalid mapping");
+        // SAFETY: Core validated the driver size. No clone or command can refer to
+        // this private allocation. Initialize every byte before forming a Rust slice.
+        for off in (0..n).step_by(4 << 20) {
+            self.check_loading()?;
+            unsafe { ptr.add(off).write_bytes(0, (n - off).min(4 << 20)) };
+        }
+        self.check_loading()?;
+        // SAFETY: all bytes are initialized, the callback cannot retain the borrow,
+        // and the owner stays live until after it returns.
+        fill(unsafe { std::slice::from_raw_parts_mut(ptr, n) })?;
+        self.check_loading()?;
+        Ok(b)
+    }
+    fn check_loading(&self) -> Result<()> {
+        self.core.guard.check(0)?;
+        self.check_mapped_capacity(0)
     }
     pub fn device_charge(&self, b: &Buf) -> Result<usize> {
         ensure!(b.owner.charge > 0 && Arc::ptr_eq(&self.core, &b.owner.core), "untracked VRAM");
         Ok(b.owner.charge)
     }
-    pub fn check_session(&self) -> Result<()> {
-        ensure!(!self.st().main.pending, "unfenced release");
+    pub fn check_retirement(&self) -> Result<()> {
+        let s = self.st();
+        ensure!(
+            retirement_ready([
+                s.main.pending,
+                s.main.recording,
+                s.transfer.pending,
+                s.transfer.recording,
+                s.wait_dma,
+                s.capturing,
+                s.batch,
+            ]),
+            "cannot retire a published page before both queues and table updates are fenced"
+        );
         Ok(())
     }
     pub fn finish_session(&self) -> Result<()> {
@@ -598,6 +712,7 @@ impl Vk {
         )
     }
     pub fn dtod(&self, src: &Buf, from: usize, dst: &Buf, to: usize, len: usize) -> Result<()> {
+        ensure!(self.owns(src) && self.owns(dst), "cross-device Vulkan buffer copy");
         src.range(from, len)?;
         dst.range(to, len)?;
         let mut s = self.st();
@@ -620,7 +735,11 @@ impl Vk {
     pub fn put<T: bytemuck::Pod>(&self, x: &[T], b: &Buf, off: usize) -> Result<()> {
         self.htod(bytemuck::cast_slice(x), b, off)
     }
+    pub(super) fn owns(&self, buf: &Buf) -> bool {
+        Arc::ptr_eq(&self.core, &buf.owner.core)
+    }
     pub fn htod(&self, bytes: &[u8], b: &Buf, off: usize) -> Result<()> {
+        ensure!(self.owns(b), "foreign Vulkan upload buffer");
         b.range(off, bytes.len())?;
         if bytes.len() <= 65536 {
             let mut s = self.st();
@@ -643,6 +762,7 @@ impl Vk {
         Ok(())
     }
     pub fn memset(&self, b: &Buf) -> Result<()> {
+        ensure!(self.owns(b), "foreign Vulkan fill buffer");
         b.range(0, b.len())?;
         let mut s = self.st();
         let cb = s.cb()?;
@@ -657,7 +777,9 @@ impl Vk {
         let n = count.checked_mul(size_of::<T>()).context("readback length")?;
         self.dtod(b, off, &tmp, 0, n)?;
         self.sync()?;
-        let mut out = vec![T::zeroed(); count];
+        let mut out = Vec::<T>::new();
+        out.try_reserve_exact(count).context("readback allocation")?;
+        out.resize(count, T::zeroed());
         unsafe {
             std::ptr::copy_nonoverlapping(tmp.owner.mapped as *const u8, out.as_mut_ptr().cast::<u8>(), n);
         }
@@ -680,6 +802,7 @@ impl Vk {
         Ok(())
     }
     pub fn prefetch_slot(&self, a: &Buf, src: usize, b: &Buf, dst: usize, len: usize) -> Result<()> {
+        ensure!(self.owns(a) && self.owns(b), "foreign Vulkan replica buffer");
         a.range(src, len)?;
         b.range(dst, len)?;
         ensure!(a.owner.mapped != 0 && b.owner.charge != 0, "invalid replica source or destination");
@@ -892,6 +1015,7 @@ impl Vk {
             list.push(("moe_down_combine", w.to_vec()));
         }
         for (name, s) in list {
+            self.core.guard.check(0)?;
             self.pipeline(name, &s)?;
         }
         Ok(())
@@ -916,9 +1040,9 @@ mod tests {
             for free in [0usize, 7, 101, 900, opening, opening + 1234] {
                 for usage in [0usize, 9, 10, 153, 900] {
                     for retained in [0usize, 100, 800, 5314854912] {
-                        let cap = free + usage.saturating_sub(10);
+                        let cap = free + usage;
                         let spendable = (cap * 9 / 10).min(cap.saturating_sub(opening - opening * 9 / 10));
-                        let left = spendable.saturating_sub(usage.saturating_sub(10).max(retained));
+                        let left = spendable.saturating_sub(usage.max(10 + retained));
                         for extra in [0usize, 23, 608 << 20] {
                             let gate = DeviceLimit {
                                 opening_used: 10,
@@ -928,8 +1052,9 @@ mod tests {
                                 minimum_capacity: 0,
                                 minimum_free: 0,
                                 minimum_room: 0,
+                                max_charge: usize::MAX,
                             };
-                            let budget = || Budget { free, used: usage };
+                            let budget = || Budget { reported: cap, used: usage };
                             let allowed = left.saturating_sub(extra);
                             assert!(!gate.permits(budget(), 0));
                             assert!(!gate.permits(budget(), allowed + 1));
@@ -943,6 +1068,13 @@ mod tests {
         }
     }
     #[test]
+    fn retirement_requires_idle_queues_and_no_recording() {
+        for bits in 0..128 {
+            let busy = std::array::from_fn(|i| bits & (1 << i) != 0);
+            assert_eq!(retirement_ready(busy), bits == 0);
+        }
+    }
+    #[test]
     fn reject_stale_or_falling_budget() {
         let mut gate = DeviceLimit {
             opening_used: 10,
@@ -952,10 +1084,14 @@ mod tests {
             minimum_capacity: 0,
             minimum_free: 0,
             minimum_room: 0,
+            max_charge: usize::MAX,
         };
-        let b = || Budget { free: 900, used: 110 };
-        assert!(gate.permits(b(), 90));
-        assert!(!gate.permits(b(), 91));
+        let b = || Budget { reported: 1010, used: 110 };
+        assert!(gate.permits(b(), 89));
+        assert!(!gate.permits(b(), 90));
+        gate.max_charge = 88;
+        assert!(gate.permits(b(), 88));
+        assert!(!gate.permits(b(), 89));
         gate.minimum_free = 901;
         assert!(!gate.permits(b(), 1));
     }

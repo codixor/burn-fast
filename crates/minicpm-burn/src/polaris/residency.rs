@@ -1,10 +1,7 @@
 //! GPU-visible system-memory homes and stable hot replicas. Only aggregate
-//! access counts cross to the host, never router logits or token activations.
+//! access counts are used by the scheduler. A dual session also relays the hidden state.
 use super::device::{Card, Sample};
-use super::{
-    engine::{Buf, GgmlType, Mat, Vk},
-    memory,
-};
+use super::engine::{Buf, GgmlType, Mat, Vk};
 use anyhow::{Context, Result, ensure};
 use burn_fast_minicpm_pack::StreamPack as Pack;
 use burn_fast_residency::{Layer, capacities};
@@ -39,7 +36,7 @@ struct Growth {
 }
 
 fn falling(old: Sample, new: Sample) -> bool {
-    new.free < old.free || new.room < old.room || new.free.saturating_add(new.used) < old.free.saturating_add(old.used)
+    new.free < old.free || new.room < old.room || new.reported < old.reported
 }
 
 impl Growth {
@@ -135,6 +132,7 @@ impl Bank {
 }
 pub struct Residency {
     pub banks: Vec<Bank>,
+    first: usize,
     pub histogram: Buf,
     pub identity: Buf,
     pending: bool,
@@ -175,15 +173,24 @@ fn layout(pack: &Pack, layer: usize) -> Result<([Mat; 3], usize)> {
     Ok((mats, stride))
 }
 impl Residency {
-    pub fn new<F, T>(card: &Card, pack: &Pack, dense: F) -> Result<(Self, T)>
+    pub fn new<F, T>(card: &Card, pack: &Pack, blocks: std::ops::Range<usize>, dense: F) -> Result<(Self, T)>
     where
         F: FnOnce() -> Result<T>,
     {
-        let layouts = (1..=L).map(|l| layout(pack, l)).collect::<Result<Vec<_>>>()?;
+        let first = blocks.start.max(1);
+        ensure!(first < blocks.end && blocks.end <= L + 1, "invalid expert range");
+        let layouts = (first..blocks.end).map(|l| layout(pack, l)).collect::<Result<Vec<_>>>()?;
+        let layers = layouts.len();
         let specs = layouts.iter().map(|(_, s)| (*s, N)).collect::<Vec<_>>();
         let bytes: usize = specs.iter().map(|(s, n)| s * n).sum();
-        let embedding = pack.weights.get("token_embd.weight").context("missing embedding")?.bytes;
-        memory::check_host_headroom(bytes.checked_add(embedding).context("host weight size overflow")?, 5 << 30)?;
+        let embedding = if blocks.start == 0 {
+            pack.weights.get("token_embd.weight").context("missing embedding")?.bytes
+        } else {
+            0
+        };
+        let mapped = bytes.checked_add(embedding).context("host weight size overflow")?;
+        card.vk().check_host(mapped.try_into()?)?;
+        card.vk().check_mapped_capacity(mapped.try_into()?)?;
 
         let g = card.gpu();
         let dense = dense()?;
@@ -200,30 +207,30 @@ impl Residency {
             "insufficient VRAM even for mapped-only experts"
         );
         let pre_allocated = card.sample()?.allocated;
-        let histogram = card.alloc(L * N * size_of::<u32>())?;
+        let histogram = card.alloc(layers * N * size_of::<u32>())?;
         g.memset(&histogram)?;
         let identity = card.alloc(N * size_of::<i32>())?;
         g.put(&(0..N as i32).collect::<Vec<_>>(), &identity, 0)?;
-        let mut banks = Vec::with_capacity(L);
+        let mut banks = Vec::with_capacity(layers);
         // Allocate required metadata before optional cache pages. Charging
         // by VkMemoryRequirements::size includes per-buffer padding.
-        let tables = (0..L).map(|_| card.alloc(N * size_of::<u64>())).collect::<Result<Vec<_>>>()?;
+        let tables = (0..layers).map(|_| card.alloc(N * size_of::<u64>())).collect::<Result<Vec<_>>>()?;
         let initial_metadata = card.sample()?.allocated.checked_sub(pre_allocated).context("metadata accounting")?;
         let mut replicas: usize = 0;
         let mut full = false;
         for (i, (((mats, stride), &slots), addresses)) in layouts.iter().copied().zip(&caps).zip(tables).enumerate() {
             let mut pages = Vec::with_capacity(N.div_ceil(PAGE) + 1);
             let size = stride * N;
-            let (home, ptr) = g.alloc_host_mapped(size)?.context("Vulkan mapped RAM required")?;
-            ensure!(!ptr.is_null() && home.len() == size, "invalid mapped length");
-            // SAFETY: no command refers to this private coherent allocation until the
-            // entire bank has been filled. Failures discard it without publishing it.
-            let dest = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
-            dest.fill(0);
-            for (proj, mat) in PROJ.iter().zip(&mats) {
-                let name = format!("blk.{}.ffn_{proj}_exps.weight", i + 1);
-                pack.chunks(&name, |off, src| scatter(dest, stride, mat.off, mat.bytes, off, src))?;
-            }
+            let home = g.load_mapped(size, |dest| {
+                for (proj, mat) in PROJ.iter().zip(&mats) {
+                    let name = format!("blk.{}.ffn_{proj}_exps.weight", first + i);
+                    pack.chunks(&name, |off, src| {
+                        card.check_loading()?;
+                        scatter(dest, stride, mat.off, mat.bytes, off, src)
+                    })?;
+                }
+                Ok(())
+            })?;
             let mut actual = 0;
             for first in (0..slots).step_by(PAGE) {
                 if full {
@@ -231,11 +238,11 @@ impl Residency {
                 }
                 let count = PAGE.min(slots - first);
                 let len = stride * count;
-                let Some(buf) = card.try_alloc(len, TARGET as usize, None)? else {
+                let Some(buf) = card.try_alloc(len, TARGET as usize, None, budget.saturating_sub(replicas))? else {
                     full = true;
                     break;
                 };
-                replicas += card.vk().device_charge(&buf)?;
+                replicas = replicas.checked_add(card.vk().device_charge(&buf)?).context("replica size overflow")?;
                 g.dtod(&home, first * stride, &buf, 0, len)?;
                 pages.push(Page { first, buf });
                 actual += count;
@@ -246,11 +253,9 @@ impl Residency {
             let bank = Bank { mats, home, pages, stride, local, addresses };
             bank.update(g)?;
             banks.push(bank);
-            // Begin DMA immediately while the next mapped bank is filled.
-            g.kick()?;
-            if i % 8 == 7 {
-                g.sync()?;
-            }
+            // Complete this bank before allocating or reading the next one.
+            g.sync()?;
+            g.check_host(0)?;
         }
         g.sync()?;
         card.check_vram("loaded")?;
@@ -262,12 +267,13 @@ impl Residency {
             replicas >> 20,
             bytes >> 20,
             banks.iter().map(|b| b.local.slots()).sum::<usize>(),
-            L * N,
+            layers * N,
             g.copy_beside_overlaps()
         );
         Ok((
             Self {
                 banks,
+                first,
                 histogram,
                 identity,
                 pending: false,
@@ -307,15 +313,16 @@ impl Residency {
     fn observe(&mut self, s: Sample) {
         self.min_free = self.min_free.min(s.free);
         self.min_room = self.min_room.min(s.room);
-        let charge = s.used.max(s.allocated);
+        let charge = (s.reported as i128 - s.reserve as i128 - s.room).clamp(0, usize::MAX as i128) as usize;
         self.peak_used = self.peak_used.max(charge);
-        let capacity = (s.used as u128 + s.free as u128).max(1);
+        let capacity = s.reported.max(1) as u128;
         self.peak_bp = self.peak_bp.max((charge as u128 * 10000).div_ceil(capacity));
         self.low_samples += usize::from(s.room < 0);
     }
     // Called only at graph-safe boundaries. On the normal path this is
     // one coherent heap snapshot and no extra fence or transfer.
     pub fn rebalance(&mut self, card: &Card, step: usize, allow_growth: bool) -> Result<()> {
+        card.vk().check_host(0)?;
         let mut s = card.sample()?;
         self.checks += 1;
         self.decode_checks += usize::from(allow_growth);
@@ -344,7 +351,7 @@ impl Residency {
         self.shrinks += usize::from(self.bytes < before);
         self.grows += usize::from(self.bytes > before);
         if before != self.bytes {
-            memory::check_host_headroom(0, 5 << 30)?;
+            card.vk().check_host(0)?;
             eprintln!(
                 "Burn resize: step={step} before={before} after={} free_before={} free_after={} used={} allocated={} reserve={} slots={}",
                 self.bytes,
@@ -363,6 +370,10 @@ impl Residency {
         self.join(g)?;
         // Do not drop any buffer until *all* affected tables route back to
         // the immutable homes and the fence covers pending DMA and graph use.
+        // Fence all readers before taking pages out of the owning banks.
+        // A fallible table update must never free a page still in flight.
+        g.sync()?;
+        g.check_retirement()?;
         let mut retired = Vec::new();
         let mut changed = [false; L];
         while need > 0 {
@@ -419,11 +430,11 @@ impl Residency {
             self.growth.pressure(Instant::now());
             return Ok(fresh);
         }
-        let Some(buf) = card.try_alloc(len, TARGET as usize, Some(fresh))? else {
+        let Some(buf) = card.try_alloc(len, TARGET as usize, Some(fresh), g.cap.saturating_sub(self.bytes))? else {
             self.growth.pressure(Instant::now());
             return card.sample();
         };
-        self.bytes += card.vk().device_charge(&buf)?;
+        self.bytes = self.bytes.checked_add(card.vk().device_charge(&buf)?).context("replica size overflow")?;
         b.pages.push(Page { first, buf });
         let dst = &b.pages.last().unwrap().buf;
         for copy in b.local.resize(first + count) {
@@ -470,12 +481,18 @@ impl Residency {
             return Ok(());
         }
         self.steps = 0;
-        let hits = g.get::<u32>(&self.histogram, 0, L * N)?;
+        let hits = g.get::<u32>(&self.histogram, 0, self.banks.len() * N)?;
         g.memset(&self.histogram)?;
         let mut moved = 0;
         for (i, (b, h)) in self.banks.iter_mut().zip(hits.as_chunks::<N>().0.iter()).enumerate() {
             let total = h.iter().map(|&x| x as usize).sum::<usize>();
-            ensure!(total == self.expected, "layer {} route count {} expected {}", i + 1, total, self.expected);
+            ensure!(
+                total == self.expected,
+                "layer {} route count {} expected {}",
+                self.first + i,
+                total,
+                self.expected
+            );
             self.routes += total as u64;
             if phase == Phase::Drain {
                 continue;
@@ -593,7 +610,14 @@ fn archived_pressure_steps_cannot_grow_even_with_a_primed_gate() {
     let floor = 751_307_164;
     let start = Instant::now();
     for (i, value) in free.into_iter().enumerate() {
-        let s = Sample { free: value, reserve: floor, used: 0, allocated: 0, room: (value - floor) as i128 };
+        let s = Sample {
+            reported: value,
+            free: value,
+            reserve: floor,
+            used: 0,
+            allocated: 0,
+            room: (value - floor) as i128,
+        };
         let mut gate = Growth { last: Some(s), since: Some(start), observations: STEADY, blocked_until: None };
         assert!(!gate.ready(start + Duration::from_secs(1), s, true), "step {}", i + 39);
         assert!(reclaim_bytes(s.room, 1 << 30).is_some());
@@ -631,6 +655,7 @@ fn growth_requires_stable_headroom() {
     let mut gate = Growth::default();
     let t = Instant::now();
     let sample = |mib: usize| Sample {
+        reported: (5 << 30) + (mib << 20),
         free: mib << 20,
         room: ((mib - 716) << 20) as i128,
         used: 5 << 30,
@@ -650,21 +675,32 @@ fn growth_requires_stable_headroom() {
 #[test]
 fn full_external_burst_fits_and_falling_capacity_blocks_growth() {
     const { assert!(LOW - (512 << 20) >= 64 << 20) };
-    let s = Sample { free: 1700 << 20, room: 800 << 20, used: 5 << 30, allocated: 5 << 30, reserve: 716 << 20 };
+    let s = Sample {
+        reported: (5 << 30) + (1700 << 20),
+        free: 1700 << 20,
+        room: 800 << 20,
+        used: 5 << 30,
+        allocated: 5 << 30,
+        reserve: 716 << 20,
+    };
     let mut gate = Growth::default();
     let now = Instant::now();
     for i in 0..=3 {
         let ready = gate.ready(now + Duration::from_millis(i * 100), s, true);
         assert_eq!(ready, i == 3);
     }
-    assert!(!gate.ready(now + Duration::from_millis(301), Sample { used: s.used - 1, ..s }, true));
+    assert!(!gate.ready(
+        now + Duration::from_millis(301),
+        Sample { reported: s.reported - 1, used: s.used - 1, ..s },
+        true
+    ));
     assert!(falling(s, Sample { free: s.free - 1, ..s }));
 }
 fn metadata_bytes() -> usize {
     L * N * (size_of::<u64>() + size_of::<u32>()) + N * size_of::<i32>()
 }
 
-fn replica_budget(remaining: usize) -> usize {
+pub(super) fn replica_budget(remaining: usize) -> usize {
     remaining.saturating_sub(PREFILL_HEADROOM + BURST_HEADROOM + metadata_bytes())
 }
 

@@ -1,6 +1,6 @@
 //! Hardware-only Vulkan discovery and automatic MiniCPM5 sessions.
 //! The 'vulkan' Cargo feature includes native and portable compute.
-//! No model is opened by discovery. Each session stays on a single GPU.
+//! No model is opened by discovery. Only dual-chat or the dual APIs opt into two GPUs.
 use crate::Checkpoint;
 use anyhow::{Context, Result, ensure};
 use ash::{Entry, vk};
@@ -48,6 +48,11 @@ pub struct Adapter {
     pub uuid: String,
     pub integrated: bool,
     pub profile: Profile,
+    pub vendor_id: u32,
+    /// Independent of the shader profile, so a different subgroup cannot raise the cap.
+    pub rx580: bool,
+    /// Live Vulkan process budget for the selected local heap, before usage.
+    pub process_budget_bytes: u64,
     pub free_bytes: u64,
     pub opening_reserve_bytes: u64,
     pub subgroup_size: Option<u32>,
@@ -128,11 +133,18 @@ fn portable_limits(limits: &vk::PhysicalDeviceLimits) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn probe(
-    api: &ash::Instance,
-    pd: vk::PhysicalDevice,
-    index: usize,
-) -> Result<(Adapter, vk::PhysicalDeviceMemoryProperties, usize)> {
+pub(crate) struct Probed {
+    pub card: Adapter,
+    #[cfg(feature = "polaris")]
+    pub mem: vk::PhysicalDeviceMemoryProperties,
+    #[cfg(feature = "polaris")]
+    pub heap: usize,
+    #[cfg(feature = "polaris")]
+    pub luid: Option<[u8; 8]>,
+    #[cfg(feature = "polaris")]
+    pub mapped_room: Option<u64>,
+}
+pub(crate) fn probe(api: &ash::Instance, pd: vk::PhysicalDevice, index: usize) -> Result<Probed> {
     // SAFETY: only queried on a physical device belonging to this live instance.
     let p = unsafe { api.get_physical_device_properties(pd) };
     let name = p.device_name_as_c_str()?.to_string_lossy().into_owned();
@@ -161,18 +173,22 @@ pub(crate) fn probe(
     }
     let mem = mem.memory_properties;
     let heap = primary_heap(mem.memory_heaps_as_slice(), mem.memory_types_as_slice())?;
-    let free = b.heap_budget[heap].min(mem.memory_heaps[heap].size).saturating_sub(b.heap_usage[heap]);
-    ensure!(free > 0, "no live available GPU memory");
+    let reported = b.heap_budget[heap].min(mem.memory_heaps[heap].size);
+    let free = reported.saturating_sub(b.heap_usage[heap]);
+    ensure!(free > reported.div_ceil(10), "no live available GPU memory beyond the process reserve");
     ensure!(id.device_uuid != [0; 16], "device lacks a usable UUID");
     let uuid = id.device_uuid.iter().map(|x| format!("{x:02x}")).collect();
     let mut card = Adapter {
         index,
+        vendor_id: p.vendor_id,
+        rx580: crate::safety::is_rx580(p.vendor_id, &name),
         name,
         uuid,
         integrated: p.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU,
         profile: Profile::Portable,
+        process_budget_bytes: reported,
         free_bytes: free,
-        opening_reserve_bytes: free.div_ceil(10),
+        opening_reserve_bytes: reported.div_ceil(10),
         subgroup_size: None,
         shader_fp64: false,
         max_native_buffer: None,
@@ -208,7 +224,17 @@ pub(crate) fn probe(
         );
         portable_limits(&p.limits)?;
     }
-    Ok((card, mem, heap))
+    Ok(Probed {
+        card,
+        #[cfg(feature = "polaris")]
+        mem,
+        #[cfg(feature = "polaris")]
+        heap,
+        #[cfg(feature = "polaris")]
+        luid: (id.device_luid_valid != 0 && id.device_luid != [0; 8]).then_some(id.device_luid),
+        #[cfg(feature = "polaris")]
+        mapped_room: crate::polaris::memory::opening_room(&mem, &b),
+    })
 }
 
 impl Inventory {
@@ -230,12 +256,12 @@ impl Inventory {
             (
                 a.profile == Profile::Portable,
                 a.integrated,
-                std::cmp::Reverse(a.free_bytes - a.opening_reserve_bytes),
+                std::cmp::Reverse(a.free_bytes.saturating_sub(a.opening_reserve_bytes)),
                 a.index,
             )
         });
     }
-    fn select(&self, pin: Option<(usize, &str)>) -> Result<&Adapter> {
+    pub(crate) fn select(&self, pin: Option<(usize, &str)>) -> Result<&Adapter> {
         if let Some((index, id)) = pin {
             return self
                 .adapters
@@ -250,17 +276,36 @@ impl Inventory {
 /// Enumerate without loading a checkpoint or submitting GPU work. The final
 /// Vulkan budget is sampled again at session initialization and throughout use.
 pub fn adapters() -> Result<Inventory> {
+    discover(|_| {})
+}
+
+pub(crate) fn discover(mut observe: impl FnMut(&Probed)) -> Result<Inventory> {
     let inst = Instance::open()?;
     let mut inventory = Inventory { adapters: vec![], skipped: vec![] };
     // SAFETY: the instance outlives enumeration and all physical-device queries.
     for (index, pd) in unsafe { inst.api.enumerate_physical_devices()? }.into_iter().enumerate() {
         match probe(&inst.api, pd, index) {
-            Ok((card, _, _)) => inventory.adapters.push(card),
+            Ok(probe) => {
+                observe(&probe);
+                inventory.adapters.push(probe.card);
+            }
             Err(e) => inventory.skipped.push((index, e.to_string())),
         }
     }
     inventory.order();
     Ok(inventory)
+}
+
+#[cfg(feature = "polaris")]
+pub use crate::polaris::split::{DualPlan, PlannedStage};
+
+/// Preview an automatically selected pair without creating logical Vulkan
+/// devices, submitting compute, or reading model tensors. The plan is a
+/// snapshot only. Opening a session checks the live budgets again.
+#[cfg(feature = "polaris")]
+pub fn dual_plan(ckpt: Checkpoint, cap: usize) -> Result<DualPlan> {
+    let ckpt = ckpt.protect()?;
+    Ok(crate::polaris::split::automatic(&ckpt, cap)?.1)
 }
 
 enum Runtime {
@@ -270,7 +315,7 @@ enum Runtime {
     Portable { model: Box<crate::Model>, history: Vec<(String, String)> },
 }
 
-/// One conversation on one hardware GPU. No device migration after opening.
+/// One conversation on a pinned GPU or explicit pair. No migration after opening.
 pub struct Session {
     adapter: Adapter,
     runtime: Runtime,
@@ -284,7 +329,40 @@ impl Session {
     pub fn pinned(checkpoint: Checkpoint, index: usize, uuid: &str, cap: usize) -> Result<Self> {
         Self::open(checkpoint, Some((index, uuid)), cap)
     }
+    /// Explicit opt-in. Select two compatible native devices or return an
+    /// error. Never substitute a single GPU, CPU or a second pair on failure.
+    #[cfg(feature = "polaris")]
+    pub fn dual_auto(ckpt: Checkpoint, cap: usize) -> Result<Self> {
+        let ckpt = ckpt.protect()?;
+        let (inventory, plan) = crate::polaris::split::automatic(&ckpt, cap)?;
+        let a = &plan.secondary.adapter;
+        let b = &plan.main.adapter;
+        eprintln!("Burn dual auto selected secondary={} ({}) main={} ({})", a.index, a.name, b.index, b.name);
+        Self::open_pair(ckpt, (a.index, &a.uuid), (b.index, &b.uuid), cap, &inventory)
+    }
+
+    /// Use two pinned native Vulkan devices. The first adapter runs the
+    /// leading stage and is the adapter returned by adapter().
+    #[cfg(feature = "polaris")]
+    pub fn dual(ckpt: Checkpoint, secondary: (usize, &str), main: (usize, &str), cap: usize) -> Result<Self> {
+        crate::polaris::Session::validate_pair(secondary, main)?;
+        let ckpt = ckpt.protect()?;
+        Self::open_pair(ckpt, secondary, main, cap, &adapters()?)
+    }
+    #[cfg(feature = "polaris")]
+    fn open_pair(
+        ckpt: Checkpoint,
+        secondary: (usize, &str),
+        main: (usize, &str),
+        cap: usize,
+        inventory: &Inventory,
+    ) -> Result<Self> {
+        let adapter = inventory.select(Some(secondary))?.clone();
+        let session = crate::polaris::Session::dual_with_inventory(ckpt, secondary, main, cap, inventory)?;
+        Ok(Self { adapter, runtime: Runtime::Native(Box::new(session)) })
+    }
     fn open(ckpt: Checkpoint, pin: Option<(usize, &str)>, cap: usize) -> Result<Self> {
+        let ckpt = ckpt.protect()?;
         let mut inventory = adapters()?;
         let host = ckpt.info.expert_bytes + ckpt.pack.weights["token_embd.weight"].bytes as u64;
         // Reserve room for fixed tensors, KV, metadata, prefill and scratch.
@@ -345,13 +423,18 @@ impl Session {
         &self.adapter
     }
     pub fn reply(&mut self, question: &str) -> Result<String> {
+        self.reply_limited(question, 128)
+    }
+    /// Cap generation before starting GPU work. The normal chat limit is 128.
+    pub fn reply_limited(&mut self, question: &str, max_new: usize) -> Result<String> {
+        ensure!((1..=128).contains(&max_new), "output limit must be 1..=128");
         match &mut self.runtime {
             #[cfg(feature = "polaris")]
-            Runtime::Native(s) => s.reply(question),
+            Runtime::Native(s) => s.reply_limited(question, max_new),
             #[cfg(feature = "gpu")]
             Runtime::Portable { model, history } => {
                 let ids = model.tokenizer().prompt(history, question)?;
-                let tokens = model.generate(&ids, 128)?;
+                let tokens = model.generate(&ids, max_new)?;
                 let answer = model.tokenizer().decode(&tokens)?;
                 history.push((question.to_owned(), answer.clone()));
                 Ok(answer)
@@ -408,7 +491,7 @@ impl Inventory {
     fn filter_memory(&mut self, mandatory: u64, host: u64) {
         self.adapters.retain(|a| {
             let need = mandatory.saturating_add(if a.integrated { host } else { 0 });
-            let ok = a.free_bytes - a.opening_reserve_bytes >= need;
+            let ok = a.free_bytes.saturating_sub(a.opening_reserve_bytes) >= need;
             if !ok {
                 self.skipped.push((a.index, "insufficient budget for fixed storage and reserve".into()));
             }
@@ -425,8 +508,11 @@ mod tests {
             index,
             uuid: format!("{:032x}", index + 1),
             name: "test".into(),
+            vendor_id: 0x1002,
+            rx580: profile == Profile::Rx580,
             integrated: false,
             profile,
+            process_budget_bytes: free,
             free_bytes: free,
             opening_reserve_bytes: free.div_ceil(10),
             subgroup_size: None,

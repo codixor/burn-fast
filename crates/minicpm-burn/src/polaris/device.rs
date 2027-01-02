@@ -1,6 +1,8 @@
 //! Burn 0.22 inference backend. Vulkan BDA preserves the checkpoint's K blocks.
 //! All handles are private to a single serialized session. The arena retains
 //! its high-water mark until the session and all recorded dispatches are gone.
+#[cfg(test)]
+use super::engine::Budget;
 use super::engine::{Buf, DeviceLimit, GgmlType, GpuTensor, Vk};
 use anyhow::{Context, Result, ensure};
 use burn_backend::{
@@ -10,47 +12,37 @@ use burn_std::{BoolStore, DeviceSettings, QuantConfig, QuantScheme, QuantStore, 
 use std::fmt::{self, Debug};
 use std::sync::{Arc, Mutex};
 
-fn pin(index: usize, uuid: &str) -> Result<u16> {
+pub(super) fn pin(index: usize, uuid: &str) -> Result<u16> {
     ensure!(
         uuid.len() == 32 && uuid.bytes().all(|b| b.is_ascii_hexdigit()) && uuid.bytes().any(|b| b != b'0'),
         "supply an explicit, nonzero Vulkan device UUID"
     );
     Ok(index.try_into()?)
 }
-/// Keep at least the opening reserve. If the usable heap grows, raise
-/// the reserve too. Never count memory used by the initial Vulkan context.
+/// The whole reported process budget defines the reserve, including bytes
+/// already in use when the Vulkan session opened.
 #[derive(Clone, Copy, Debug)]
 struct VramBudget {
-    available: usize,
+    reported: usize,
     used_at_open: usize,
     reserve: usize,
 }
 impl VramBudget {
-    fn capture(free: Option<usize>, used: Option<usize>) -> Result<Self> {
-        let available = free.context("live Vulkan VRAM budget unavailable")?;
+    fn capture(reported: Option<usize>, used: Option<usize>) -> Result<Self> {
+        let reported = reported.context("live Vulkan VRAM budget unavailable")?;
         let used_at_open = used.context("Vulkan VRAM usage unavailable")?;
-        ensure!(available > 0, "no available VRAM");
-        Ok(Self { available, used_at_open, reserve: available.div_ceil(10) })
+        ensure!(reported > used_at_open, "no available VRAM");
+        let reserve = reported.div_ceil(10);
+        ensure!(reported - used_at_open >= reserve, "opening VRAM already below reserve");
+        Ok(Self { reported, used_at_open, reserve })
     }
     fn limit(self) -> usize {
-        self.available - self.reserve
-    }
-    fn sample(self, free: usize, used: usize, allocated: usize) -> Sample {
-        let used = used.saturating_sub(self.used_at_open);
-        let capacity = free.saturating_add(used);
-        let reserve = self.reserve.max(capacity.div_ceil(10));
-        // Charge retained allocations even when Vulkan accounting lags.
-        let charge = used.max(allocated);
-        let room = capacity as i128 - reserve as i128 - charge as i128;
-        Sample { free, used, allocated, reserve, room }
-    }
-    #[cfg(test)]
-    fn remaining(self, free: usize, used: usize, allocated: usize) -> usize {
-        self.sample(free, used, allocated).remaining()
+        self.reported - self.used_at_open - self.reserve
     }
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Sample {
+    pub reported: usize,
     pub free: usize,
     pub used: usize,
     pub allocated: usize,
@@ -85,25 +77,25 @@ fn reserve_rounds_up_and_unknown_budget_fails_closed() {
 }
 #[test]
 fn budget_accounts_for_other_app_pressure_and_driver_lag() {
-    let b = VramBudget::capture(Some(1000), Some(60)).unwrap();
-    assert_eq!(b.remaining(1000, 60, 200), 700);
-    assert_eq!(b.remaining(770, 290, 200), 670);
-    assert_eq!(b.remaining(520, 260, 200), 420);
-    assert_eq!(b.remaining(1200, 60, 0), 1080);
-    assert_eq!(b.sample(1200, 60, 0).reserve, 120);
-    assert_eq!(b.sample(70, 560, 500).room, -30);
-    assert_eq!(b.sample(70, 560, 500).reserve, 100);
-    assert_eq!(b.remaining(100, 100, 0), 0);
-    // If the OS raises the total budget to 700 + (1000 - 60),
-    // reserve 164 and permit 536 more. Stale lower usage cannot hide
-    // a larger set of retained buffers.
-    assert_eq!(b.remaining(700, 1000, 0), 536);
-    assert_eq!(b.remaining(700, 1000, 1477), 0);
+    let b = VramBudget::capture(Some(1060), Some(60)).unwrap();
+    assert_eq!(b.limit(), 894);
+    let sample = |reported, used, n| Budget { reported, used }.sample(b.used_at_open, b.reserve, n);
+    assert_eq!(sample(1060, 60, 200).remaining(), 694);
+    assert_eq!(sample(1060, 290, 200).remaining(), 664);
+    assert_eq!(sample(780, 260, 200).remaining(), 414);
+    assert_eq!(sample(1260, 60, 0).reserve, 126);
+    assert_eq!(sample(630, 560, 500).room, -36);
+    assert_eq!(sample(630, 560, 500).reserve, 106);
+    assert_eq!(sample(400, 560, 500).room, -266);
+    assert_eq!(sample(1700, 1000, 0).remaining(), 530);
+    assert_eq!(sample(1700, 1000, 1477).remaining(), 0);
+    assert_eq!(sample(1060, 20, 0).remaining(), 894);
+    assert!(VramBudget::capture(Some(1060), Some(980)).is_err());
 }
 #[test]
 fn large_device_can_exceed_previous_cache_cap() {
     let b = VramBudget::capture(Some(16usize << 30), Some(0)).unwrap();
-    assert!(b.remaining(15usize << 30, 1usize << 30, 0) > 8usize << 30);
+    assert!(Budget { reported: b.reported, used: 1 << 30 }.sample(0, b.reserve, 0).remaining() > 8usize << 30);
 }
 
 #[derive(Clone, Default, Debug)]
@@ -175,14 +167,21 @@ fn scratch_capacity_is_bounded() {
     assert_eq!(scratch_bytes(64 * 16, 2048), Some(8 << 20));
 }
 impl Card {
-    pub fn open(index: usize, uuid: &str, cap: usize) -> Result<Self> {
+    pub fn open(
+        index: usize,
+        uuid: &str,
+        cap: usize,
+        guard: Arc<crate::safety::Guard>,
+        readback: usize,
+    ) -> Result<Self> {
         let selector = pin(index, uuid)?;
-        let gpu = Vk::new(index, &uuid.to_ascii_lowercase(), cap)?;
+        let gpu = Vk::new(index, &uuid.to_ascii_lowercase(), cap, guard, readback)?;
         let opening = gpu.device_budget()?;
-        let budget = VramBudget::capture(Some(opening.free), Some(opening.used))?;
+        let budget = VramBudget::capture(Some(opening.reported), Some(opening.used))?;
         eprintln!(
-            "Burn VRAM policy: available={} limit={} reserve={} bytes (90% of live free VRAM)",
-            budget.available,
+            "Burn VRAM policy: index={index} process_budget={} opening_usage={} limit={} reserve={} bytes",
+            budget.reported,
+            budget.used_at_open,
             budget.limit(),
             budget.reserve
         );
@@ -202,18 +201,25 @@ impl Card {
     }
     fn snapshot(&self, allocated: usize) -> Result<Sample> {
         let live = self.vk().device_budget()?;
-        let sample = self.rt().budget.sample(live.free, live.used, allocated);
+        let b = self.rt().budget;
+        let sample = live.sample(b.used_at_open, b.reserve, allocated);
         self.vk().observe(sample);
         Ok(sample)
     }
     pub fn sample(&self) -> Result<Sample> {
         self.snapshot(*self.rt().allocated.lock().unwrap())
     }
+    /// Validate both Vulkan heaps and the host without emitting per-chunk logs.
+    pub fn check_loading(&self) -> Result<()> {
+        self.vk().check_host(0)?;
+        self.sample()?.validate()
+    }
     pub fn check_vram(&self, stage: &str) -> Result<usize> {
         let s = self.sample()?;
-        super::memory::check_host_headroom(0, 5 << 30)?;
+        self.vk().check_host(0)?;
         eprintln!(
-            "Burn VRAM {stage}: free={} used={} allocated={} remaining={} bytes reserve={}",
+            "Burn VRAM {stage}: {self} process_budget={} free={} used={} allocated={} remaining={} bytes reserve={}",
+            s.reported,
             s.free,
             s.used,
             s.allocated,
@@ -226,9 +232,15 @@ impl Card {
     // Only the owner thread allocates or retires device buffers. Host
     // mappings are separate. Reusing an arena buffer charges it only once.
     pub fn alloc(&self, bytes: usize) -> Result<Buf> {
-        self.try_alloc(bytes, 0, None)?.context("VRAM request exceeds the live 90% limit")
+        self.try_alloc(bytes, 0, None, usize::MAX)?.context("VRAM request exceeds the live 90% limit")
     }
-    pub fn try_alloc(&self, bytes: usize, extra: usize, trend: Option<Sample>) -> Result<Option<Buf>> {
+    pub fn try_alloc(
+        &self,
+        bytes: usize,
+        extra: usize,
+        trend: Option<Sample>,
+        max_charge: usize,
+    ) -> Result<Option<Buf>> {
         ensure!(bytes > 0, "empty allocation");
         let mut allocated = self.rt().allocated.lock().unwrap();
         let b = self.rt().budget;
@@ -238,8 +250,9 @@ impl Card {
             floor: b.reserve,
             extra,
             minimum_free: trend.map_or(0, |s| s.free),
-            minimum_capacity: trend.map_or(0, |s| s.free.saturating_add(s.used)),
+            minimum_capacity: trend.map_or(0, |s| s.reported),
             minimum_room: trend.map_or(0, |s| s.remaining()),
+            max_charge,
         };
         let Some(buf) = self.vk().alloc_guarded(bytes, limit)? else { return Ok(None) };
         let cost = self.vk().device_charge(&buf)?;
@@ -248,8 +261,9 @@ impl Card {
         // Roll back an unpublished page before any copy can address it.
         let after = self.snapshot(next)?;
         if after.room < extra as i128 {
+            // No command has received this address. Rollback is independent
+            // of pending operations on other, already published pages.
             drop(buf);
-            self.vk().check_session()?;
             return Ok(None);
         }
         *allocated = next;
@@ -258,9 +272,9 @@ impl Card {
     // No retirement credit for a view, live clone, or failed fence.
     pub fn retire(&self, buf: Buf) -> Result<()> {
         ensure!(buf.unique_allocation(), "shared cache allocation");
+        self.vk().check_retirement()?;
         let cost = self.vk().device_charge(&buf)?;
         drop(buf);
-        self.vk().check_session()?;
         let mut allocated = self.rt().allocated.lock().unwrap();
         *allocated = allocated.checked_sub(cost).context("VRAM charge underflow")?;
         Ok(())
@@ -281,6 +295,7 @@ impl Card {
         })
     }
     pub fn matrix(&self, w: &GpuTensor) -> Tensor {
+        assert!(self.gpu().owns(w.buf()), "foreign router weights");
         assert_eq!(w.ty, GgmlType::F32);
         Tensor {
             storage: Arc::new(Storage { card: self.clone(), buf: w.buf().clone(), recycle: false }),
@@ -450,4 +465,22 @@ fn require_explicit_pin_and_round_trip_device_ids() {
 #[should_panic]
 fn reject_other_device_kind() {
     Card::from_id(DeviceId::new(0, 1));
+}
+
+#[test]
+fn separate_process_budgets_account_for_desktop_and_pressure() {
+    // Decimal GB for the example. Production takes byte counts from Vulkan.
+    let reported = 7_400_000_000;
+    let secondary = VramBudget::capture(Some(reported), Some(0)).unwrap();
+    let main = VramBudget::capture(Some(reported), Some(600_000_000)).unwrap();
+    assert_eq!(secondary.reserve, 740_000_000);
+    assert_eq!(secondary.limit(), 6_660_000_000);
+    assert_eq!(main.limit(), 6_060_000_000);
+    // The main adapter loses budget without a change in its usage counter.
+    let main_sample =
+        Budget { reported: 3_000_000_000, used: 600_000_000 }.sample(main.used_at_open, main.reserve, 2_000_000_000);
+    assert_eq!(main_sample.room, -340_000_000);
+    assert_eq!(main_sample.remaining(), 0);
+    assert!(main_sample.validate().is_err());
+    assert_eq!(secondary.limit(), 6_660_000_000);
 }

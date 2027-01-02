@@ -77,7 +77,7 @@ impl Budget {
             opening,
             samples: std::cell::Cell::new(Samples {
                 open_free: opening.free,
-                opening_floor: opening.free.div_ceil(10),
+                opening_floor: opening.free.saturating_add(opening.used).div_ceil(10),
                 min_free: u64::MAX,
                 min_margin: i128::MAX,
                 ..Default::default()
@@ -99,11 +99,15 @@ impl Budget {
         self.samples.set(s);
     }
     pub fn floor(&self, h: Heap) -> u64 {
-        self.opening.free.max(h.free.saturating_add(h.used.saturating_sub(self.opening.used))).div_ceil(10)
+        self.opening.free.saturating_add(self.opening.used).max(h.free.saturating_add(h.used)).div_ceil(10)
     }
     pub fn room(&self, h: Heap, held: u64) -> Result<u64> {
-        let growth = h.used.saturating_sub(self.opening.used);
-        let debit = held.saturating_sub(growth);
+        let debit = self
+            .opening
+            .used
+            .checked_add(held)
+            .ok_or_else(|| anyhow::anyhow!("VRAM accounting overflow"))?
+            .saturating_sub(h.used);
         h.free
             .checked_sub(self.floor(h))
             .and_then(|x| x.checked_sub(debit))
@@ -128,9 +132,9 @@ mod tests {
     fn lagging_counters_charge_bytes_once() {
         let a = Heap { free: 1001, used: 200 };
         let p = Budget::new(a);
-        assert_eq!(p.floor(a), 101);
-        assert_eq!(p.room(a, 800).unwrap(), 100);
-        assert_eq!(p.room(Heap { free: 201, used: 1000 }, 800).unwrap(), 100);
+        assert_eq!(p.floor(a), 121);
+        assert_eq!(p.room(a, 800).unwrap(), 80);
+        assert_eq!(p.room(Heap { free: 201, used: 1000 }, 800).unwrap(), 80);
         assert!(p.room(Heap { free: 100, used: 1000 }, 800).is_err());
         assert!(Heap::read(800, 801).is_err());
         assert!(Heap::read(0, 0).is_err());
@@ -149,7 +153,7 @@ mod tests {
         b.observe(Heap { free: 90, used: 900 });
         b.observe(Heap { free: 1001, used: 10 });
         let r = b.samples();
-        assert_eq!((r.checks, r.below_reserve, r.min_free, r.min_margin), (3, 1, 90, -11));
+        assert_eq!((r.checks, r.below_reserve, r.min_free, r.min_margin), (3, 1, 90, -12));
     }
     #[test]
     fn stable_samples_and_cooldown() {

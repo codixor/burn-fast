@@ -74,6 +74,10 @@ impl Device {
         gpu.heap()?;
         Ok(gpu)
     }
+    pub(crate) fn rx580(&self) -> bool {
+        let info = self.adapter.get_info();
+        crate::safety::is_rx580(info.vendor, &info.name)
+    }
     pub(crate) fn integrated(&self) -> bool {
         self.adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
     }

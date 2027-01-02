@@ -25,6 +25,10 @@ pub struct Details {
 }
 pub struct Checkpoint {
     #[cfg(any(feature = "gpu", feature = "polaris"))]
+    path: std::path::PathBuf,
+    #[cfg(any(feature = "gpu", feature = "polaris"))]
+    pub(crate) guard: Option<crate::safety::Guard>,
+    #[cfg(any(feature = "gpu", feature = "polaris"))]
     pub(crate) pack: StreamPack,
     pub(crate) info: Details,
     pub(crate) text: crate::Chat,
@@ -58,7 +62,7 @@ impl Field {
 pub(crate) fn field<'a>(meta: &'a Fields, key: &str) -> Result<&'a Field> {
     meta.get(key).with_context(|| format!("missing BPK field {key}"))
 }
-fn spec(mut check: impl FnMut(String, Vec<u64>, bool) -> Result<()>) -> Result<()> {
+pub(crate) fn spec(mut check: impl FnMut(String, Vec<u64>, bool) -> Result<()>) -> Result<()> {
     let shape = |r: usize, c: usize| vec![c as u64, r as u64];
     check("token_embd.weight".into(), shape(VOCAB, D), false)?;
     check("output_norm.weight".into(), vec![D as u64], true)?;
@@ -89,7 +93,8 @@ fn spec(mut check: impl FnMut(String, Vec<u64>, bool) -> Result<()>) -> Result<(
 impl Checkpoint {
     /// Validate the directory and tokenizer without reading weights or opening a GPU.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let pack = StreamPack::open(path.as_ref())?;
+        let path = path.as_ref().canonicalize().context("resolve BPK file")?;
+        let pack = StreamPack::open(&path)?;
         let mut bytes = pack.config.as_slice();
         let meta: Fields = ciborium::de::from_reader_with_recursion_limit(&mut bytes, 16)?;
         ensure!(
@@ -165,9 +170,36 @@ impl Checkpoint {
         Ok(Self {
             #[cfg(any(feature = "gpu", feature = "polaris"))]
             pack,
+            #[cfg(any(feature = "gpu", feature = "polaris"))]
+            path,
+            #[cfg(any(feature = "gpu", feature = "polaris"))]
+            guard: None,
             info,
             text,
         })
+    }
+    /// Check storage before even reading the directory. Runtime entry points
+    /// recheck headroom with the exact validated weight count.
+    #[cfg(any(feature = "gpu", feature = "polaris"))]
+    pub fn open_protected(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().canonicalize().context("resolve BPK file")?;
+        let guard = crate::safety::Guard::acquire(&path, 0)?;
+        let mut checkpoint = Self::open(&path)?;
+        ensure!(checkpoint.path == path, "checkpoint path changed during preflight");
+        guard.check_start(checkpoint.info.weight_bytes)?;
+        checkpoint.guard = Some(guard);
+        Ok(checkpoint)
+    }
+    /// Reserve the session and validate the host before adapter discovery. Idempotent.
+    /// Runtime entry points also require this check for library callers.
+    #[cfg(any(feature = "gpu", feature = "polaris"))]
+    pub(crate) fn protect(mut self) -> Result<Self> {
+        if let Some(guard) = &self.guard {
+            guard.check_start(self.info.weight_bytes)?;
+        } else {
+            self.guard = Some(crate::safety::Guard::acquire(&self.path, self.info.weight_bytes)?);
+        }
+        Ok(self)
     }
     pub fn details(&self) -> &Details {
         &self.info
