@@ -46,8 +46,12 @@ jobs:
           cargo clippy --locked --no-default-features --features cuda --all-targets -- -D warnings
           cargo check --locked --features cuda --bin burn-fast-minicpm
           cargo tree --locked --edges normal,build --prefix none > "$RUNNER_TEMP/default-gpu.txt"
-          if grep -E '^(cudarc|nvml-wrapper|nvml-wrapper-sys) ' "$RUNNER_TEMP/default-gpu.txt"; then
-            echo "The default build unexpectedly requires CUDA or NVML."
+          # CubeCL monitoring already pulls in NVML transitively on Linux.
+          # Reject CUDA execution anywhere and direct NVML in the default build.
+          cargo tree --locked --edges normal,build --prefix none --depth 1 > "$RUNNER_TEMP/direct-gpu.txt"
+          if grep -E '^(cudarc|burn-cuda|cubecl-cuda) ' "$RUNNER_TEMP/default-gpu.txt" ||
+             grep -E '^(nvml-wrapper|nvml-wrapper-sys) ' "$RUNNER_TEMP/direct-gpu.txt"; then
+            echo "CUDA backend dependencies leaked into the default build."
             exit 1
           fi
           cargo tree --locked --no-default-features --features cuda --edges normal,build --prefix none > "$RUNNER_TEMP/cuda.txt"

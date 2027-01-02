@@ -20,7 +20,8 @@ keeps its existing default features.
 With `--no-default-features --features cuda`, the standalone runner uses one
 UUID-pinned NVIDIA GPU, batches prompt tokens and reads selected experts from
 mapped RAM when needed. It checks a 10% VRAM reserve plus 128 MiB against live
-CUDA and NVML readings. Default Vulkan builds do not pull in CUDA or NVML.
+CUDA and NVML readings. CUDA execution stays opt-in. The default Vulkan
+dependency tree is unchanged, including CubeCL’s existing NVML monitoring on Linux.
 
 The [RTX 5080 benchmark](crates/minicpm-burn/benchmarks/cuda/README.md#verified-result)
 measured a median **87.17 tokens/s** and **2.04 s** to ready across three
